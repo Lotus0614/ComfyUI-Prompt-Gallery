@@ -1,5 +1,6 @@
 import json
 
+from storage._json_import import import_json_to_sqlite
 from storage.image_field import ImageFieldStorage
 
 
@@ -7,8 +8,7 @@ EXTRACT_CODE = "def extract_func(item):\n    return item.get('promptString', '')
 
 
 def test_legacy_fields_default_to_plain_text(tmp_path):
-    fields_file = tmp_path / "image_fields.json"
-    fields_file.write_text(json.dumps({
+    (tmp_path / "image_fields.json").write_text(json.dumps({
         "fields": [{
             "id": "legacy-field",
             "name": "Legacy",
@@ -19,14 +19,14 @@ def test_legacy_fields_default_to_plain_text(tmp_path):
             "options": [],
         }],
     }), encoding="utf-8")
+    import_json_to_sqlite(tmp_path)
 
     storage = ImageFieldStorage(tmp_path)
     legacy = storage.get_by_id("legacy-field")
 
     assert legacy["renderHtml"] is False
-    persisted = json.loads(fields_file.read_text(encoding="utf-8"))
-    persisted_legacy = next(field for field in persisted["fields"] if field["id"] == "legacy-field")
-    assert persisted_legacy["renderHtml"] is False
+    reloaded = ImageFieldStorage(tmp_path)
+    assert reloaded.get_by_id("legacy-field")["renderHtml"] is False
 
 
 def test_create_and_update_html_rendering_option(tmp_path):
@@ -58,6 +58,17 @@ def test_builtin_fields_have_expected_render_modes(tmp_path):
         for field in builtin_fields
         if field["id"] != "builtin_ksampler"
     )
+
+
+def test_reorder_persists(tmp_path):
+    storage = ImageFieldStorage(tmp_path)
+    a = storage.create("A", EXTRACT_CODE)
+    b = storage.create("B", EXTRACT_CODE)
+
+    ordered = storage.reorder([b["id"], a["id"]])
+
+    assert [f["id"] for f in ordered][:2] == [b["id"], a["id"]]
+    assert [f["id"] for f in ImageFieldStorage(tmp_path).get_all()][:2] == [b["id"], a["id"]]
 
 
 def test_builtin_ksampler_renders_all_sampler_nodes(tmp_path):

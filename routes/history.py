@@ -1,33 +1,208 @@
 """
 历史图片与分组图片 API
 """
+import asyncio
 import json
-from collections import OrderedDict
 from aiohttp import web
 import server
-from ..storage import get_storage, get_custom_filter_storage, get_image_field_storage
+from ..storage import (
+    get_storage,
+    get_custom_filter_storage,
+    get_image_field_storage,
+)
 from ._sandbox import compile_filter as _compile_custom_filter, compile_extract as _compile_extract
+
+
+def _sort_groups(groups):
+    """日期倒序，未分类固定放最后。"""
+    groups.sort(key=lambda g: (g["date"] == "未分类", g["date"]), reverse=True)
+    if groups and groups[0].get("date") == "未分类":
+        groups.append(groups.pop(0))
+    return groups
+
+
+def _history_item(path, mapping_type, saved_at, size):
+    return {
+        "path": path,
+        "type": mapping_type,
+        "savedAt": saved_at,
+        "mtime": saved_at,
+        "size": size,
+        "prompts": [],
+    }
+
+
+def _build_groups_sql(mapping_storage, prompt_filter, prompt_filters, search_query,
+                      favorites_only, target_group, offset, limit, summary,
+                      include_comfy_output):
+    """builtin_date 的纯 SQL 快路径：分组、计数、翻页都在数据库里完成。"""
+    prompt_terms = []
+    if prompt_filter:
+        prompt_terms.append(prompt_filter)
+    prompt_terms.extend(prompt_filters or [])
+    exclude_comfy = not include_comfy_output
+
+    groups = {}
+    total = 0
+    if target_group is not None:
+        # 单组请求不需要全部计数：只查这一组，省掉一次全表分组。
+        info = mapping_storage.group_count_by_date(
+            target_group, prompt_terms=prompt_terms, search=search_query,
+            exclude_comfy_output=exclude_comfy, only_favorites=favorites_only,
+        )
+        total = info["count"]
+        if info["count"] > 0:
+            groups[target_group] = {
+                "date": target_group,
+                "timestamp": info["timestamp"],
+                "images": [],
+                "count": info["count"],
+            }
+            for row in mapping_storage.iter_date_group_items(
+                    prompt_terms=prompt_terms, search=search_query,
+                    exclude_comfy_output=exclude_comfy, only_favorites=favorites_only,
+                    group_key=target_group, offset=offset, limit=limit):
+                groups[target_group]["images"].append(_history_item(
+                    row["path"], row["type"], row["savedAt"], row["size"]))
+    else:
+        counts = mapping_storage.group_counts_by_date(
+            prompt_terms=prompt_terms, search=search_query,
+            exclude_comfy_output=exclude_comfy, only_favorites=favorites_only,
+        )
+        for row in counts:
+            groups[row["date"]] = {
+                "date": row["date"],
+                "timestamp": row["timestamp"],
+                "images": [],
+                "count": row["count"],
+            }
+            total += row["count"]
+        if not summary:
+            for row in mapping_storage.iter_date_group_items(
+                    prompt_terms=prompt_terms, search=search_query,
+                    exclude_comfy_output=exclude_comfy, only_favorites=favorites_only):
+                group = groups.get(row["groupKey"])
+                if group is not None:
+                    group["images"].append(_history_item(
+                        row["path"], row["type"], row["savedAt"], row["size"]))
+
+    sorted_groups = _sort_groups(list(groups.values()))
+    return {
+        "success": True,
+        "groups": sorted_groups,
+        "totalImages": total,
+        "dateList": [g["date"] for g in sorted_groups],
+    }
+
+
+def _build_groups(mapping_storage, prompt_filter, prompt_filters, search_query,
+                  active_filters, group_extract_fn, favorites_only,
+                  target_group, offset, limit, summary, include_comfy_output):
+    """在工作线程里执行：过滤、分组、计数、按需物化图片。"""
+    prompt_terms = []
+    if prompt_filter:
+        prompt_terms.append(prompt_filter)
+    prompt_terms.extend(prompt_filters or [])
+
+    groups = {}
+    total = 0
+    for mapping in mapping_storage.iter_mappings(
+            prompt_terms=prompt_terms, search=search_query,
+            exclude_comfy_output=not include_comfy_output,
+            only_favorites=favorites_only):
+        if active_filters:
+            skip = False
+            for af in active_filters:
+                try:
+                    if not af["fn"](mapping, af["value"]):
+                        skip = True
+                        break
+                except Exception:
+                    skip = True
+                    break
+            if skip:
+                continue
+
+        try:
+            group_key = group_extract_fn(mapping) if group_extract_fn else "未分类"
+            if group_key is None or group_key == "":
+                group_key = "未分类"
+            group_key = str(group_key)
+        except Exception:
+            group_key = "未分类"
+
+        total += 1
+        group = groups.get(group_key)
+        if group is None:
+            group = {"date": group_key, "timestamp": 0, "images": [], "count": 0}
+            groups[group_key] = group
+        group["count"] += 1
+        saved_at = (mapping.get("fileInfo") or {}).get("createdAt") or 0
+        if saved_at > group["timestamp"]:
+            group["timestamp"] = saved_at
+
+        if summary or (target_group is not None and group_key != target_group):
+            continue
+
+        if target_group is not None:
+            index = group["count"] - 1
+            if index < offset or index >= offset + limit:
+                continue
+
+        group["images"].append({
+            "path": mapping.get("imagePath"),
+            "type": mapping.get("type", "local"),
+            "savedAt": saved_at,
+            "mtime": saved_at,
+            "size": (mapping.get("fileInfo") or {}).get("size", 0),
+            "prompts": [],
+        })
+    sorted_groups = _sort_groups(list(groups.values()))
+    return {
+        "success": True,
+        "groups": sorted_groups,
+        "totalImages": total,
+        "dateList": [g["date"] for g in sorted_groups],
+    }
 
 
 @server.PromptServer.instance.routes.get("/prompt_gallery/images_grouped")
 async def get_images_grouped(request):
     """
-    获取图片列表，按日期分组。
-    支持 prompt 过滤和 prompt 内容搜索。
+    获取图片列表，按日期/字段分组。
 
     Query params:
-      prompt (可选): 按单个 prompt value 过滤
-      prompts (可选): 逗号分隔的多个 prompt value，取交集
-      search (可选): 按 prompts[] 字段内容搜索
+      prompt / prompts_json: 按 prompt value 过滤（多个取交集）
+      search: 按 promptString 内容搜索
+      filters: 自定义筛查 JSON
+      group_by: 分组字段 ID
+      summary: 1 = 只返回分组和计数，不返回图片
+      group: 只返回该分组的图片（配合 offset/limit 翻页）
+      offset / limit: 分组内翻页（默认 0 / 200，最大 1000）
+      favorites_only: 1 = 只看收藏
+      include_comfy_output: 兼容旧参数，已无意义（所有来源统一在 SQLite 中）
     """
     try:
         prompt_filter = request.query.get("prompt", "").strip()
         prompts_param = request.query.get("prompts", "").strip()
         prompts_json_param = request.query.get("prompts_json", "").strip()
-        search_query = request.query.get("search", "").strip().lower()
+        search_query = request.query.get("search", "").strip()
         filters_param = request.query.get("filters", "").strip()
-        include_comfy_output = request.query.get("include_comfy_output", "").strip() == "1"
         group_by = request.query.get("group_by", "").strip() or "builtin_date"
+        include_comfy_output = request.query.get("include_comfy_output", "").strip() == "1"
+        summary = request.query.get("summary", "").strip() == "1"
+        target_group = request.query.get("group")
+        if target_group == "":
+            target_group = None
+        favorites_only = request.query.get("favorites_only", "").strip() == "1"
+        try:
+            offset = max(0, int(request.query.get("offset", "0")))
+        except ValueError:
+            offset = 0
+        try:
+            limit = max(1, min(1000, int(request.query.get("limit", "200"))))
+        except ValueError:
+            limit = 200
 
         # 多个 prompt 取交集。优先使用 JSON，避免 prompt value 中的逗号被拆坏。
         prompt_filters = None
@@ -61,11 +236,6 @@ async def get_images_grouped(request):
                 pass
 
         _, mapping_storage, _ = get_storage()
-        mappings = mapping_storage.get_all_mappings()
-
-        # comfy_output*.images.json 已在 storage glob 中排除；历史视图显式请求时才按需追加。
-        if include_comfy_output:
-            mappings = mappings + mapping_storage.get_comfy_output_mappings()
 
         # 预编译分组字段
         group_extract_fn = None
@@ -82,105 +252,25 @@ async def get_images_grouped(request):
             if extract_code:
                 group_extract_fn = _compile_extract(extract_code)
 
-        # 收集有效图片
-        valid_items = []
-        valid_raw_mappings = []  # 与 valid_items 平行，存储原始 mapping 供分组使用
-        for mapping in mappings:
-            image_path = mapping.get("imagePath")
-            if not image_path:
-                continue
-
-            prompt_string = mapping.get("promptString", "")
-            prompt_string_lower = prompt_string.lower()
-
-            # 单个 prompt 过滤
-            if prompt_filter and prompt_filter.lower() not in prompt_string_lower:
-                continue
-
-            # 交集过滤：图片必须包含所有指定 prompt
-            if prompt_filters:
-                if not all(p.lower() in prompt_string_lower for p in prompt_filters):
-                    continue
-
-            # search 过滤：检查 promptString 中是否有匹配项
-            if search_query:
-                if search_query not in prompt_string_lower:
-                    continue
-
-            # 自定义筛查：所有筛查项取交集
-            if active_filters:
-                skip = False
-                for af in active_filters:
-                    try:
-                        if not af["fn"](mapping, af["value"]):
-                            skip = True
-                            break
-                    except Exception:
-                        skip = True
-                        break
-                if skip:
-                    continue
-
-            saved_at = mapping.get("fileInfo", {}).get("createdAt", 0)
-            file_info = mapping.get("fileInfo", {})
-            size = file_info.get("size", 0)
-
-            valid_items.append({
-                "path": image_path,
-                "type": mapping.get("type", "local"),
-                "savedAt": saved_at,
-                # mtime 与 savedAt 同值，供前端按时间排序/选择使用（对齐旧 /prompt_images 字段）
-                "mtime": saved_at,
-                "size": size,
-                "prompts": [],
-                "promptString": prompt_string,
-            })
-            valid_raw_mappings.append(mapping)
-
-        # 分组（统一通过图片字段 extractor）
-        groups_dict = OrderedDict()
-        for i, item in enumerate(valid_items):
-            raw_mapping = valid_raw_mappings[i]
-            try:
-                group_key = group_extract_fn(raw_mapping)
-                if group_key is None or group_key == "":
-                    group_key = "未分类"
-                group_key = str(group_key)
-            except Exception:
-                group_key = "未分类"
-
-            if group_key not in groups_dict:
-                groups_dict[group_key] = {
-                    "date": group_key,
-                    "timestamp": item.get("savedAt", 0),
-                    "images": [],
-                }
-            groups_dict[group_key]["images"].append(item)
-
-        # 组内按时间降序
-        for group in groups_dict.values():
-            group["images"].sort(key=lambda x: x["savedAt"], reverse=True)
-            group["count"] = len(group["images"])
-
-        groups = sorted(
-            groups_dict.values(),
-            key=lambda g: (g["date"] == "未分类", g["date"]),
-            reverse=True,
+        if group_by == "builtin_date" and not active_filters:
+            payload = await asyncio.to_thread(
+                _build_groups_sql,
+                mapping_storage, prompt_filter, prompt_filters, search_query,
+                favorites_only, target_group, offset, limit, summary,
+                include_comfy_output,
+            )
+        else:
+            payload = await asyncio.to_thread(
+                _build_groups,
+                mapping_storage, prompt_filter, prompt_filters, search_query,
+                active_filters, group_extract_fn, favorites_only,
+                target_group, offset, limit, summary, include_comfy_output,
+            )
+        return web.json_response(
+            payload,
+            dumps=lambda d: json.dumps(d, ensure_ascii=False),
         )
-        if groups and groups[0].get("date") == "未分类":
-            groups.append(groups.pop(0))
-        date_list = [g["date"] for g in groups]
-
-        payload = {
-            "success": True,
-            "groups": groups,
-            "totalImages": len(valid_items),
-            "dateList": date_list,
-        }
-        return web.json_response(payload)
     except Exception as e:
         import traceback
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)
-
-

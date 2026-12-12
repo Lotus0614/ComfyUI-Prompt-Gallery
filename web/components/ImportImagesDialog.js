@@ -32,7 +32,6 @@ export function ImportImagesDialog({
   const [regexPattern, setRegexPattern] = useState('@([^,]+),');
   const [autoCreatePrompt, setAutoCreatePrompt] = useState(true);
   const [urlDecode, setUrlDecode] = useState(false);
-  const [separateStorage, setSeparateStorage] = useState(false);
 
   // 打开时重置配置状态（对话框常驻挂载，状态会跨次打开残留）
   useEffect(() => {
@@ -40,7 +39,6 @@ export function ImportImagesDialog({
       setParseStrategy('auto_create');
       setRegexPattern('@([^,]+),');
       setUrlDecode(false);
-      setSeparateStorage(false);
     }
   }, [isOpen]);
 
@@ -54,7 +52,6 @@ export function ImportImagesDialog({
         categoryId: currentPrompt.categoryId,
         promptName: currentPrompt.value,
         displayName: currentPrompt.name || currentPrompt.value,
-        separateStorage,
       };
     } else {
       // 分类视图：使用解析配置
@@ -65,7 +62,6 @@ export function ImportImagesDialog({
         regexPattern: regexPattern,
         autoCreatePrompt: autoCreatePrompt,
         urlDecode: urlDecode,
-        separateStorage,
       };
     }
   };
@@ -77,14 +73,12 @@ export function ImportImagesDialog({
         mode: 'single',
         images: null, // 稍后在handleImport中填充
         config: buildConfig(),
-        separateStorage,
       };
     } else {
       return {
         mode: 'custom',
         images: null, // 稍后在handleImport中填充
         config: buildConfig(),
-        separateStorage,
       };
     }
   };
@@ -148,7 +142,6 @@ export function ImportImagesDialog({
         mode: viewMode === 'prompt' ? 'single' : 'custom',
         images: images,
         config: buildConfig(),
-        separateStorage,
       };
 
       const response = await fetch('/prompt_gallery/import/batch', {
@@ -198,15 +191,6 @@ export function ImportImagesDialog({
   // ============ 渲染函数 ============
 
   const renderConfigOptions = () => {
-    const separateStorageCheckbox = h('div', { class: 'form-checkbox' }, [
-      h('input', {
-        type: 'checkbox',
-        checked: separateStorage,
-        onInput: (e) => setSeparateStorage(e.target.checked),
-      }),
-      h('label', {}, '分离存储（写入新文件而非追加到主文件）'),
-    ]);
-
     // 分类视图：显示完整配置
     if (viewMode !== 'prompt') {
       return h('div', { class: 'import-config' }, [
@@ -255,13 +239,11 @@ export function ImportImagesDialog({
           }),
           h('label', {}, 'URL解码文件名'),
         ]),
-
-        separateStorageCheckbox,
       ]);
     }
 
-    // Prompt视图：仅显示分离存储选项
-    return h('div', { class: 'import-config' }, [separateStorageCheckbox]);
+    // Prompt视图：没有额外配置
+    return null;
   };
 
   const renderFooter = () => {

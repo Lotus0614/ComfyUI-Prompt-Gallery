@@ -63,6 +63,7 @@ export function HistoryView() {
     cardLayoutMode: ctx.cardLayoutMode,
     enableFavorites: true,
     favoritesOnly: ctx.showImageFavoritesOnly,
+    paged: true,
     onVisibleCountChange: ctx.setImageTotalCount,
     openLightbox: ctx.openLightbox,
     imageFields: ctx.imageFields,

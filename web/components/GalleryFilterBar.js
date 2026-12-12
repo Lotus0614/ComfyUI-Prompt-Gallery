@@ -97,10 +97,20 @@ export function GalleryFilterBar() {
         h('input', {
           class: 'gallery-search-input',
           type: 'text',
-          placeholder: '搜索Prompt或分类...',
+          placeholder: ctx.globalSearch ? '全局搜索 Prompt（跨分类）...' : '搜索Prompt或分类...',
           value: searchInput,
           onInput: handleSearchInput,
         }),
+
+        h(
+          'button',
+          {
+            class: `gallery-filter-btn ${ctx.globalSearch ? 'active' : ''}`,
+            onClick: () => ctx.setGlobalSearch((prev) => !prev),
+            title: ctx.globalSearch ? '正在全局搜索，点击切回当前分类' : '在所有分类中搜索 Prompt',
+          },
+          [h(Icon, { name: 'search', size: 14 }), ' 全局'],
+        ),
 
         h(
           'button',
@@ -135,7 +145,7 @@ export function GalleryFilterBar() {
           ctx.sortOrder === 'asc' ? h(Icon, { name: 'arrow-up', size: 16 }) : h(Icon, { name: 'arrow-down', size: 16 }),
         ),
 
-        h('span', { class: 'gallery-count-badge' }, `${ctx.filteredPrompts.length}/${ctx.data?.totalCount || 0}`),
+        h('span', { class: 'gallery-count-badge' }, `${ctx.filteredPrompts.length}/${ctx.promptTotalCount}`),
 
         h('div', { class: 'gallery-size-slider' }, [
           h('span', { class: 'gallery-size-label' }, '◡'),

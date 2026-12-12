@@ -192,6 +192,7 @@
    每个标签若都带模糊，一屏几十张卡片就是上百个模糊区，合成负担随卡片数线性上升。 */
 .gallery-card-name-tag,
 .gallery-card-value-tag,
+.gallery-card-category-tag,
 .gallery-card-count-tag {
   background: rgba(0, 0, 0, 0.62);
   color: #fff;
@@ -235,6 +236,14 @@
   font-size: var(--card-value-tag-font);
   min-width: 0;
   flex: 1;
+}
+
+.gallery-card-category-tag {
+  font-weight: 500;
+  color: #fff;
+  background: rgba(99, 102, 241, 0.78);
+  max-width: 45%;
+  flex: 0 1 auto;
 }
 
 .gallery-card-detail-btn {

@@ -9,24 +9,6 @@ from ..storage import get_storage
 from ..storage.import_cover import apply_import_covers
 
 
-def _make_shard_targets(storage_dir: Path, separate: bool):
-    """
-    生成分离存储的目标文件路径。
-    返回 dict: {"prompts": path|None, "images": path|None, "categories": path|None}
-    """
-    if not separate:
-        return {"prompts": None, "images": None, "categories": None}
-    from datetime import datetime
-    prefix = datetime.now().strftime("import_%Y%m%d_%H%M%S")
-    return {
-        "prompts": str(storage_dir / f"{prefix}.prompts.json"),
-        "images": str(storage_dir / f"{prefix}.images.json"),
-        "categories": str(storage_dir / f"{prefix}.categories.json"),
-    }
-
-
-
-
 # ============ Import API ============
 
 @server.PromptServer.instance.routes.post("/prompt_gallery/import/batch")
@@ -52,7 +34,6 @@ async def import_images_batch(request):
         mode = data.get("mode", "single")  # "single" | "custom"
         images = data.get("images", [])
         config = data.get("config", {})
-        separate_storage = data.get("separateStorage", False)
 
         print(f"[ImportBatch] 收到导入请求")
         print(f"  mode: {mode}")
@@ -66,7 +47,6 @@ async def import_images_batch(request):
 
         # 获取存储实例
         prompt_storage, mapping_storage, category_storage = get_storage()
-        shard_targets = _make_shard_targets(prompt_storage.storage_dir, separate_storage)
 
         # 准备输出目录
         output_dir = Path(folder_paths.get_output_directory())
@@ -158,7 +138,7 @@ async def import_images_batch(request):
                     "categoryId": r["categoryId"],
                 })
         if prompt_specs:
-            prompt_storage.add_prompts_import(prompt_specs, target_file=shard_targets["prompts"])
+            prompt_storage.add_prompts_import(prompt_specs)
 
         # 3. 批量创建映射（一次读写）
         mapping_specs = []
@@ -171,7 +151,7 @@ async def import_images_batch(request):
                     "mapping_type": "local",
                 })
         if mapping_specs:
-            mapping_storage.add_mappings_import(mapping_specs, target_file=shard_targets["images"])
+            mapping_storage.add_mappings_import(mapping_specs)
             cover_prompt_specs = [
                 {"categoryId": r["categoryId"], "value": r["value"]}
                 for r in results
@@ -506,7 +486,6 @@ async def import_unified(request):
 
         zip_bytes = await field.read(decode=True)
         target_category_id = request.query.get("categoryId", "root")
-        separate_storage = request.query.get("separate", "").lower() in ("1", "true", "yes")
 
         prompt_storage, mapping_storage, category_storage = get_storage()
         output_dir = Path(folder_paths.get_output_directory()) / "prompt_gallery"
@@ -523,13 +502,13 @@ async def import_unified(request):
                 return await _import_v2(
                     zf, manifest_data, target_category_id,
                     prompt_storage, mapping_storage, category_storage,
-                    output_dir, separate_storage,
+                    output_dir,
                 )
             else:
                 # v1: 仅Prompt+图片
                 return await _import_v1(
                     zf, manifest_data, target_category_id,
-                    prompt_storage, mapping_storage, output_dir, separate_storage,
+                    prompt_storage, mapping_storage, output_dir,
                 )
 
     except Exception as e:
@@ -538,12 +517,10 @@ async def import_unified(request):
         return web.json_response({"error": str(e)}, status=500)
 
 
-async def _import_v1(zf, manifest_data, target_category_id, prompt_storage, mapping_storage, output_dir, separate_storage=False):
+async def _import_v1(zf, manifest_data, target_category_id, prompt_storage, mapping_storage, output_dir):
     """v1 导入：仅Prompt + 图片"""
     import time
     import random
-
-    shard_targets = _make_shard_targets(prompt_storage.storage_dir, separate_storage)
 
     # 1. 批量导入 Prompt（一次读写）
     prompt_specs = []
@@ -557,7 +534,7 @@ async def _import_v1(zf, manifest_data, target_category_id, prompt_storage, mapp
             "alias": prompt_info.get("alias", ""),
             "categoryId": target_category_id,
         })
-    added_prompts_list, _ = prompt_storage.add_prompts_import(prompt_specs, target_file=shard_targets["prompts"])
+    added_prompts_list, _ = prompt_storage.add_prompts_import(prompt_specs)
 
     # 2. 提取图片文件 + 收集映射（一次读写）
     mapping_specs = []
@@ -594,7 +571,7 @@ async def _import_v1(zf, manifest_data, target_category_id, prompt_storage, mapp
                 "mapping_type": "local",
             })
 
-    mapping_storage.add_mappings_import(mapping_specs, target_file=shard_targets["images"])
+    mapping_storage.add_mappings_import(mapping_specs)
     apply_import_covers(prompt_storage, prompt_specs, mapping_specs)
 
     return web.json_response({
@@ -607,13 +584,10 @@ async def _import_v1(zf, manifest_data, target_category_id, prompt_storage, mapp
 
 
 async def _import_v2(zf, manifest_data, target_category_id,
-                     prompt_storage, mapping_storage, category_storage, output_dir,
-                     separate_storage=False):
+                     prompt_storage, mapping_storage, category_storage, output_dir):
     """v2 导入：分类树 + Prompt + 图片。"""
     import time
     import random
-
-    shard_targets = _make_shard_targets(prompt_storage.storage_dir, separate_storage)
 
     print(f"[ImportV2] 开始导入...")
     print(f"  分类: {len(manifest_data.get('categories', []))}")
@@ -663,7 +637,7 @@ async def _import_v2(zf, manifest_data, target_category_id,
             "order": spec["order"],
         })
     print(f"[ImportV2] 批量创建 {len(batch_specs)} 个分类...")
-    created_cats = category_storage.add_categories_batch(batch_specs, target_file=shard_targets["categories"])
+    created_cats = category_storage.add_categories_batch(batch_specs)
     print(f"[ImportV2] 分类创建完成: {len(created_cats)} 个")
 
     # 构建 old_to_new 映射，并修正 parentId
@@ -680,13 +654,10 @@ async def _import_v2(zf, manifest_data, target_category_id,
                 updates.append((created_cats[i]["id"], new_parent))
 
     if updates:
-        with category_storage._lock:
-            data = category_storage._read_data()
-            id_to_cat = {c["id"]: c for c in data["categories"]}
-            for cat_id, new_parent in updates:
-                if cat_id in id_to_cat:
-                    id_to_cat[cat_id]["parentId"] = new_parent
-            category_storage._write_data(data)
+        category_storage.batch_move([
+            {"id": cat_id, "parentId": new_parent}
+            for cat_id, new_parent in updates
+        ])
 
     added_categories = len(created_cats)
 
@@ -705,7 +676,7 @@ async def _import_v2(zf, manifest_data, target_category_id,
             "categoryId": new_cat_id,
         })
     print(f"[ImportV2] 批量导入 {len(prompt_specs)} 个 Prompt...")
-    added_prompts_list, _ = prompt_storage.add_prompts_import(prompt_specs, target_file=shard_targets["prompts"])
+    added_prompts_list, _ = prompt_storage.add_prompts_import(prompt_specs)
     print(f"[ImportV2] Prompt 导入完成: {len(added_prompts_list)} 个")
 
     # C. 批量导入图片映射（先提取文件，再一次写入）
@@ -744,7 +715,7 @@ async def _import_v2(zf, manifest_data, target_category_id,
             })
 
     print(f"[ImportV2] 批量导入 {len(mapping_specs)} 个图片映射...")
-    mapping_storage.add_mappings_import(mapping_specs, target_file=shard_targets["images"])
+    mapping_storage.add_mappings_import(mapping_specs)
     cover_result = apply_import_covers(prompt_storage, prompt_specs, mapping_specs)
     if cover_result["prompts"]:
         print(f"[ImportV2] 封面补齐: Prompt={cover_result['prompts']}")

@@ -1,36 +1,18 @@
 """
 设置相关 API 接口
-- 存储文件管理（查看、禁用/启用分片文件）
-- 备份管理（查看、应用备份）
+- 备份管理（查看、创建、应用）
+- 图片索引维护
 """
+import asyncio
 import json
-import re
-import shutil
 from pathlib import Path
 from aiohttp import web
 import server
 
-from ..storage._config import (
-    get_disabled_files,
-    toggle_disabled_files,
-    get_max_backups,
-    set_max_backups,
-)
 from ..storage._resolve import clear_all_caches, _resolve_storage_dir, get_storage
-from ..storage.backup import BackupManager
-from ..storage.migration import (
-    migrate_combinations_to_prompts,
-    migrate_prompt_covers_from_prompt_string,
-)
-
-STORAGE_TYPES = [
-    {"key": "prompts", "main": "prompts.json", "glob": "*.prompts.json"},
-    {"key": "categories", "main": "categories.json", "glob": "*.categories.json"},
-    {"key": "images", "main": "images.json", "glob": "*.images.json"},
-]
-
-# 匹配 prefix.type.json 中的 prefix 部分
-_PREFIX_RE = re.compile(r'^(.+)\.(prompts|categories|images)\.json$')
+from ..storage._db import DB_FILENAME, ensure_schema, get_database
+from ..storage.backup import BackupManager, get_max_backups, set_max_backups
+from ..storage.migration import backfill_prompt_covers
 
 
 def _format_size(size_bytes):
@@ -42,84 +24,34 @@ def _format_size(size_bytes):
         return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
-def _extract_prefix(filename):
-    """从分片文件名中提取 prefix，主文件返回 None"""
-    m = _PREFIX_RE.match(filename)
-    return m.group(1) if m else None
-
-
-@server.PromptServer.instance.routes.get("/prompt_gallery/settings/storage_files")
-async def get_storage_files(request):
+@server.PromptServer.instance.routes.get("/prompt_gallery/settings/database_info")
+async def get_database_info(request):
+    """当前 SQLite 数据库的位置、大小和记录数。"""
     try:
         storage_dir = _resolve_storage_dir()
-        disabled = get_disabled_files(storage_dir)
-
-        # 收集所有分片文件，按 prefix 分组
-        prefix_map = {}  # prefix -> {files: [...], size: int, disabled: bool}
-        for st in STORAGE_TYPES:
-            for f in sorted(storage_dir.glob(st["glob"])):
-                if f.name == st["main"]:
-                    continue
-                prefix = _extract_prefix(f.name)
-                if not prefix:
-                    continue
-                stat = f.stat()
-                if prefix not in prefix_map:
-                    prefix_map[prefix] = {"files": [], "totalSize": 0, "disabled": True}
-                entry = prefix_map[prefix]
-                entry["files"].append({
-                    "name": f.name,
-                    "type": st["key"],
-                    "size": stat.st_size,
-                    "sizeFormatted": _format_size(stat.st_size),
-                })
-                entry["totalSize"] += stat.st_size
-                if f.name not in disabled:
-                    entry["disabled"] = False
-
-        # 转为前端需要的列表格式
-        groups = []
-        for prefix in sorted(prefix_map.keys()):
-            entry = prefix_map[prefix]
-            groups.append({
-                "prefix": prefix,
-                "files": entry["files"],
-                "fileCount": len(entry["files"]),
-                "totalSize": entry["totalSize"],
-                "totalSizeFormatted": _format_size(entry["totalSize"]),
-                "disabled": entry["disabled"],
-            })
-
-        return web.json_response({"success": True, "groups": groups})
-    except Exception as e:
-        return web.json_response({"error": str(e)}, status=500)
-
-
-@server.PromptServer.instance.routes.post("/prompt_gallery/settings/storage_files/toggle")
-async def toggle_storage_file(request):
-    try:
-        data = await request.json()
-        prefix = data.get("prefix", "").strip()
-
-        if not prefix:
-            return web.json_response({"error": "prefix 不能为空"}, status=400)
-
-        storage_dir = _resolve_storage_dir()
-
-        # 找到该 prefix 下所有文件
-        filenames = []
-        for st in STORAGE_TYPES:
-            for f in storage_dir.glob(f"{prefix}.{st['key']}.json"):
-                if f.name != st["main"]:
-                    filenames.append(f.name)
-
-        if not filenames:
-            return web.json_response({"error": "未找到对应文件"}, status=404)
-
-        is_disabled = toggle_disabled_files(storage_dir, filenames)
-        clear_all_caches()
-
-        return web.json_response({"success": True, "disabled": is_disabled})
+        db_path = storage_dir / DB_FILENAME
+        db = get_database(db_path)
+        ensure_schema(db)
+        conn = db.connect()
+        counts = {
+            table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("images", "prompts", "categories",
+                          "custom_filters", "image_fields")
+        }
+        counts["image_favorites"] = conn.execute(
+            "SELECT count(*) FROM images WHERE favorite=1"
+        ).fetchone()[0]
+        report = db.get_meta("json_import_report", None)
+        return web.json_response({
+            "success": True,
+            "path": str(db_path),
+            "size": db_path.stat().st_size if db_path.exists() else 0,
+            "sizeFormatted": _format_size(db_path.stat().st_size if db_path.exists() else 0),
+            "walSize": (storage_dir / (DB_FILENAME + "-wal")).stat().st_size
+                       if (storage_dir / (DB_FILENAME + "-wal")).exists() else 0,
+            "counts": counts,
+            "lastImport": report,
+        })
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
@@ -144,7 +76,7 @@ async def create_backup(request):
         storage_dir = _resolve_storage_dir()
         max_bk = get_max_backups(storage_dir)
         bm = BackupManager(storage_dir, max_backups=max_bk)
-        result = bm.create_backup()
+        result = await asyncio.to_thread(bm.create_backup)
         if result:
             return web.json_response({"success": True, "backup": result.name})
         return web.json_response({"success": True, "backup": None, "message": "无文件可备份"})
@@ -160,10 +92,9 @@ async def update_max_backups(request):
             value = int(data.get("value", 3))
         except (TypeError, ValueError):
             return web.json_response({"error": "value 必须是整数"}, status=400)
-        value = max(1, min(50, value))
         storage_dir = _resolve_storage_dir()
-        set_max_backups(storage_dir, value)
-        return web.json_response({"success": True, "maxBackups": max(1, min(20, value))})
+        saved = set_max_backups(storage_dir, value)
+        return web.json_response({"success": True, "maxBackups": saved})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
@@ -176,39 +107,26 @@ async def cleanup_ghost_image_mappings(request):
 
         output_dir = Path(folder_paths.get_output_directory())
         _, mapping_storage, _ = get_storage()
-        result = mapping_storage.cleanup_missing_local_mappings(output_dir)
-
-        return web.json_response({
-            "success": True,
-            **result,
-        })
+        result = await asyncio.to_thread(
+            mapping_storage.cleanup_missing_local_mappings, output_dir
+        )
+        return web.json_response({"success": True, **result})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
 
 @server.PromptServer.instance.routes.post("/prompt_gallery/settings/backfill_covers")
-async def backfill_prompt_covers(request):
-    """手动扫描所有图片映射，为没有封面的 Prompt 补封面。"""
+async def backfill_covers(request):
+    """扫描所有图片映射，为没有封面的 Prompt 补封面。"""
     try:
         import folder_paths
 
-        storage_dir = _resolve_storage_dir()
         output_dir = Path(folder_paths.get_output_directory())
-        prompt_storage, _, _ = get_storage()
-
-        result = migrate_prompt_covers_from_prompt_string(
-            storage_dir,
-            output_dir,
-            allow_legacy_fallback=False,
-            prompt_storage=prompt_storage,
+        prompt_storage, mapping_storage, _ = get_storage()
+        result = await asyncio.to_thread(
+            backfill_prompt_covers, prompt_storage, mapping_storage, output_dir
         )
-        if result.get("migrated"):
-            clear_all_caches()
-
-        return web.json_response({
-            "success": True,
-            **result,
-        })
+        return web.json_response({"success": True, **result})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
@@ -236,30 +154,22 @@ async def apply_backup(request):
         bm = BackupManager(storage_dir, max_backups=max_bk)
         safety = bm.create_backup()
 
-        # 还原备份文件
-        for f in backup_dir.iterdir():
-            if f.is_file():
-                shutil.copy2(f, storage_dir / f.name)
+        result = await asyncio.to_thread(bm.apply_backup, backup_dir)
 
-        # 旧备份可能重新带回组合文件，恢复后立即转成 Prompt，无需等待重启。
-        migration_warning = None
-        try:
-            migrate_combinations_to_prompts(storage_dir)
-        except Exception as migration_error:
-            migration_warning = f"旧组合转换失败，将在下次启动时重试: {migration_error}"
-            print(f"[prompt_gallery] {migration_warning}")
-
-        # 清除缓存
         clear_all_caches()
 
         response = {
             "success": True,
+            "mode": result.get("mode"),
             "safety_backup": safety.name if safety else None,
         }
-        if migration_warning:
-            response["warning"] = migration_warning
+        report = result.get("report") or {}
+        if report.get("counts"):
+            response["imported"] = report["counts"]
         return web.json_response(response)
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         return web.json_response({"error": str(e)}, status=500)
 
 

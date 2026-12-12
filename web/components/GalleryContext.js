@@ -7,6 +7,7 @@ import { useState, useEffect, useMemo, useRef, useCallback, useContext } from '.
 import {
   Storage,
   fetchGalleryData,
+  searchAll,
   exportPrompts,
   exportCategory,
 } from '../utils.js';
@@ -49,6 +50,15 @@ export function GalleryProvider({ children, isOpen, onClose, initialNavigation, 
 
   // ============ 基础 UI 状态 ============
   const [searchQuery, setSearchQuery] = useState('');
+  const [globalSearch, setGlobalSearchState] = useState(() => Storage.getGlobalSearch());
+  const [globalSearchResults, setGlobalSearchResults] = useState(null);
+  const setGlobalSearch = useCallback((val) => {
+    setGlobalSearchState((prev) => {
+      const next = typeof val === 'function' ? val(prev) : val;
+      Storage.saveGlobalSearch(next);
+      return next;
+    });
+  }, []);
   const [sortBy, setSortBy] = useState('name');
   const [sortOrder, setSortOrder] = useState('desc');
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
@@ -239,8 +249,43 @@ export function GalleryProvider({ children, isOpen, onClose, initialNavigation, 
     }
   }, [currentCategory]);
 
+  // 全局搜索：跨分类查询 Prompt（与节点里的搜索一致），输入变化时取消旧请求
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!globalSearch || !query || viewMode !== 'gallery') {
+      setGlobalSearchResults(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const result = await searchAll(query, 500, controller.signal);
+        if (!controller.signal.aborted) setGlobalSearchResults(result);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          setGlobalSearchResults({ prompts: [], totalCount: 0 });
+        }
+      }
+    }, 180);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [globalSearch, searchQuery, viewMode, data]);
+
+  // 全局搜索时用搜索结果替代当前分类的 Prompt 列表（仅在有查询词时生效）
+  const globalSearchActive = globalSearch && !!searchQuery.trim() && viewMode === 'gallery';
+  const effectiveData = useMemo(() => {
+    if (!globalSearchActive) return data;
+    return { ...(data || {}), prompts: globalSearchResults?.prompts || [] };
+  }, [data, globalSearchActive, globalSearchResults]);
+
   // 过滤排序
-  const filteredPrompts = useFilteredPrompts(data, searchQuery, sortBy, sortOrder, showFavoritesOnly, favorites, categoryMgr.categories);
+  const filteredPrompts = useFilteredPrompts(effectiveData, searchQuery, sortBy, sortOrder, showFavoritesOnly, favorites, categoryMgr.categories);
+
+  const promptTotalCount = globalSearchActive
+    ? (globalSearchResults?.totalCount || 0)
+    : (data?.totalCount || 0);
 
   // ============ 历史视图分组数据（由 ImageGroupView onGroupedData 上抛） ============
   // 需在 useSelection 之前定义（useSelection 接收 historyImages）
@@ -286,7 +331,7 @@ export function GalleryProvider({ children, isOpen, onClose, initialNavigation, 
   const selection = useSelection({
     categories: categoryMgr.categories,
     currentCategoryChildren: categoryMgr.currentCategoryChildren,
-    allPrompts: data?.prompts || [],
+    allPrompts: effectiveData?.prompts || [],
     filteredPrompts,
     currentPrompt,
     currentCategory,
@@ -346,14 +391,16 @@ export function GalleryProvider({ children, isOpen, onClose, initialNavigation, 
 
   const galleryOrderedKeys = useMemo(() => {
     const keys = [];
-    categoryMgr.currentCategoryChildren.forEach((cat) => {
-      keys.push(`category:${cat.id}`);
-    });
+    if (!globalSearchActive) {
+      categoryMgr.currentCategoryChildren.forEach((cat) => {
+        keys.push(`category:${cat.id}`);
+      });
+    }
     filteredPrompts.forEach((prompt) => {
       keys.push(`prompt:${prompt.categoryId}:${prompt.value}`);
     });
     return keys;
-  }, [categoryMgr.currentCategoryChildren, filteredPrompts]);
+  }, [categoryMgr.currentCategoryChildren, filteredPrompts, globalSearchActive]);
 
   const promptOrderedKeys = useMemo(() => {
     return filteredPromptImages.map((img) => `image:${img.path}`);
@@ -797,6 +844,11 @@ export function GalleryProvider({ children, isOpen, onClose, initialNavigation, 
       filteredPrompts,
       searchQuery,
       setSearchQuery,
+      globalSearch,
+      globalSearchActive,
+      setGlobalSearch,
+      globalSearchResults,
+      promptTotalCount,
       sortBy,
       setSortBy,
       sortOrder,
@@ -962,6 +1014,10 @@ export function GalleryProvider({ children, isOpen, onClose, initialNavigation, 
       categoryMgr.categoryToDelete,
       filteredPrompts,
       searchQuery,
+      globalSearch,
+      globalSearchActive,
+      globalSearchResults,
+      promptTotalCount,
       sortBy,
       sortOrder,
       showFavoritesOnly,

@@ -159,6 +159,7 @@ export function ImageGroupView({
   onGroupByChange,
   enableFavorites = false,
   favoritesOnly = false,
+  paged = false,
   onVisibleCountChange = null,
 }) {
   const [groupData, setGroupData] = useState(null);
@@ -167,10 +168,14 @@ export function ImageGroupView({
   const [currentGroupIndex, setCurrentGroupIndex] = useState(0);
   const [loadingMore, setLoadingMore] = useState(null); // 'up' | 'down' | null
   const [imageFavorites, setImageFavorites] = useState(() => new Set());
+  const [groupImages, setGroupImages] = useState(() => ({})); // 分页模式: date -> images
 
   const scrollContainerRef = useRef(null);
   const debounceTimerRef = useRef(null);
   const prevScrollHeightRef = useRef(0);
+  const groupFetchRef = useRef(new Set());
+  const loadGenerationRef = useRef(0);
+  const GROUP_PAGE_SIZE = 300;
 
   // 侧边栏宽度（可拖拽调整）
   const [sidebarWidth, setSidebarWidth] = useState(() => {
@@ -250,8 +255,13 @@ export function ImageGroupView({
           filters: customFilters || undefined,
           includeComfyOutput: includeComfyOutput || undefined,
           groupBy: groupByField || undefined,
+          summary: paged || undefined,
+          favoritesOnly: paged && favoritesOnly ? true : undefined,
         });
         if (result.success) {
+          loadGenerationRef.current += 1;
+          setGroupImages({});
+          groupFetchRef.current.clear();
           setGroupData(result);
           setVisibleRange({ start: 0, end: 0 });
           setCurrentGroupIndex(0);
@@ -267,7 +277,47 @@ export function ImageGroupView({
         setLoading(false);
       }
     },
-    [promptFilter, promptFilters, customFilters, includeComfyOutput, groupByField, onDataLoaded, onGroupedData],
+    [promptFilter, promptFilters, customFilters, includeComfyOutput, groupByField, paged, favoritesOnly, onDataLoaded, onGroupedData],
+  );
+
+  // 分页模式：按组拉取图片，结果缓存到 groupImages
+  const loadGroupImages = useCallback(
+    async (groupKey, offset = 0) => {
+      if (!paged) return;
+      const flightKey = `${groupKey}:${offset}`;
+      if (groupFetchRef.current.has(flightKey)) return;
+      groupFetchRef.current.add(flightKey);
+      const generation = loadGenerationRef.current;
+      try {
+        const result = await fetchGroupedImages({
+          prompt: promptFilter || undefined,
+          prompts: promptFilters || undefined,
+          search: searchQuery || undefined,
+          filters: customFilters || undefined,
+          includeComfyOutput: includeComfyOutput || undefined,
+          groupBy: groupByField || undefined,
+          group: groupKey,
+          offset,
+          limit: GROUP_PAGE_SIZE,
+          favoritesOnly: favoritesOnly || undefined,
+        });
+        const group = (result.groups || []).find((g) => g.date === groupKey);
+        const page = group ? (group.images || []) : [];
+        if (generation !== loadGenerationRef.current) return;
+        setGroupImages((prev) => ({
+          ...prev,
+          [groupKey]: offset > 0 ? [...(prev[groupKey] || []), ...page] : page,
+        }));
+      } catch (err) {
+        showToast('加载分组图片失败: ' + err.message, 'error');
+        if (offset === 0) {
+          setGroupImages((prev) => ({ ...prev, [groupKey]: [] }));
+        }
+      } finally {
+        groupFetchRef.current.delete(flightKey);
+      }
+    },
+    [paged, promptFilter, promptFilters, searchQuery, customFilters, includeComfyOutput, groupByField, favoritesOnly],
   );
 
   // 首次挂载、filter 变化或 searchQuery 变化时加载（search 增加 300ms debounce）
@@ -291,14 +341,23 @@ export function ImageGroupView({
   // ============ 可见分组 ============
   const groups = groupData?.groups || [];
 
+  // 分页模式：把已拉取的组图片合并进分组
+  const mergedGroups = useMemo(() => {
+    if (!paged) return groups;
+    return groups.map((g) => (
+      groupImages[g.date] !== undefined ? { ...g, images: groupImages[g.date] } : g
+    ));
+  }, [groups, groupImages, paged]);
+
   // 过滤乐观删除的图片；开启只看收藏时同时过滤非收藏图片并隐藏空分组。
+  // 分页模式下收藏由服务端筛选，前端不再过滤。
   // 左侧分组列表与计数都基于过滤后的结果。
   const displayGroups = useMemo(() => {
     const hasRemoved = removedPaths && removedPaths.size > 0;
-    const onlyFavorites = enableFavorites && favoritesOnly;
-    if (!hasRemoved && !onlyFavorites) return groups;
+    const onlyFavorites = enableFavorites && favoritesOnly && !paged;
+    if (!hasRemoved && !onlyFavorites) return mergedGroups;
     const result = [];
-    for (const g of groups) {
+    for (const g of mergedGroups) {
       const baseImages = g.images || [];
       const images = baseImages.filter(
         (i) => (!hasRemoved || !removedPaths.has(i.path)) && (!onlyFavorites || imageFavorites.has(i.path)),
@@ -307,7 +366,7 @@ export function ImageGroupView({
       result.push(images.length === baseImages.length ? g : { ...g, images, count: images.length });
     }
     return result;
-  }, [groups, removedPaths, enableFavorites, favoritesOnly, imageFavorites]);
+  }, [mergedGroups, removedPaths, enableFavorites, favoritesOnly, paged, imageFavorites]);
 
   const groupList = useMemo(() => displayGroups.map((g) => g.date), [displayGroups]);
 
@@ -315,6 +374,16 @@ export function ImageGroupView({
     const { start, end } = visibleRange;
     return displayGroups.slice(start, end + 1);
   }, [displayGroups, visibleRange]);
+
+  // 分页模式：可见分组按需拉取图片
+  useEffect(() => {
+    if (!paged || loading) return;
+    for (const group of visibleGroups) {
+      if ((group.count || 0) > 0 && groupImages[group.date] === undefined) {
+        loadGroupImages(group.date);
+      }
+    }
+  }, [paged, loading, visibleGroups, groupImages, loadGroupImages]);
 
   // 切换只看收藏后分组数量会变化，回到顶部避免索引错位
   useEffect(() => {
@@ -332,8 +401,11 @@ export function ImageGroupView({
   }, [displayGroups.length]);
 
   const visibleImageCount = useMemo(
-    () => displayGroups.reduce((sum, g) => sum + (g.images?.length || 0), 0),
-    [displayGroups],
+    () => displayGroups.reduce(
+      (sum, g) => sum + (paged ? (g.count || 0) : (g.images?.length || 0)),
+      0,
+    ),
+    [displayGroups, paged],
   );
 
   // 顶部计数跟随实际展示的图片数（收藏过滤、乐观删除后保持准确）
@@ -413,8 +485,7 @@ export function ImageGroupView({
     return () => { if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current); };
   }, []);
 
-  const handleJumpToGroup = useCallback((groupIndex) => {
-    setCurrentGroupIndex(groupIndex);
+  const handleJumpToGroup = useCallback((groupIndex) => {    setCurrentGroupIndex(groupIndex);
     setVisibleRange({ start: groupIndex, end: groupIndex });
     requestAnimationFrame(() => {
       if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
@@ -512,7 +583,9 @@ export function ImageGroupView({
     ]);
   }
 
-  if (groups.length === 0 || displayGroups.every((g) => (g.images || []).length === 0)) {
+  if (groups.length === 0 || !displayGroups.some(
+    (g) => (paged ? (g.count || 0) : (g.images || []).length) > 0,
+  )) {
     return h('div', { class: 'image-group-view-empty' }, favoritesOnly ? '暂无收藏图片' : '暂无图片');
   }
 
@@ -563,15 +636,22 @@ export function ImageGroupView({
                   h('span', { class: 'date-group-count' }, `${group.count} 张`),
                 ]),
 
-                group.images.length > 0
-                  ? h(LazyList, {
-                      items: group.images,
-                      renderItem: (img, imgIndex) => renderImageItem(img, imgIndex, groupIndex),
-                      layout: cardLayoutMode === 'adaptive' ? 'flex' : 'grid',
-                      className: 'prompt-detail-grid' + (cardLayoutMode === 'adaptive' ? ' adaptive' : ''),
-                      style: gridStyle,
-                      scrollContainer: 'parent',
-                    })
+                group.images.length > 0 || (paged && group.count > 0)
+                  ? h('div', {}, [
+                      h(LazyList, {
+                        items: group.images,
+                        renderItem: (img, imgIndex) => renderImageItem(img, imgIndex, groupIndex),
+                        layout: cardLayoutMode === 'adaptive' ? 'flex' : 'grid',
+                        className: 'prompt-detail-grid' + (cardLayoutMode === 'adaptive' ? ' adaptive' : ''),
+                        style: gridStyle,
+                        scrollContainer: 'parent',
+                      }),
+                      paged && group.images.length < group.count &&
+                        h('button', {
+                          class: 'image-group-load-more',
+                          onClick: () => loadGroupImages(group.date, group.images.length),
+                        }, `加载更多（${group.images.length}/${group.count}）`),
+                    ])
                   : h('div', { class: 'date-group-empty' }, '无图片'),
               ],
             ),

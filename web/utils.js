@@ -101,6 +101,18 @@ export const Storage = {
       console.error('Failed to save card layout mode:', e);
     }
   },
+  getGlobalSearch() {
+    try {
+      return localStorage.getItem('prompt-gallery-global-search') === '1';
+    } catch {
+      return false;
+    }
+  },
+  saveGlobalSearch(enabled) {
+    try {
+      localStorage.setItem('prompt-gallery-global-search', enabled ? '1' : '0');
+    } catch {}
+  },
   getTheme() {
     try {
       return localStorage.getItem('prompt-gallery-theme') || 'dark';
@@ -191,8 +203,8 @@ export async function updateCategory(categoryId, data) {
   return await response.json();
 }
 
-export async function searchAll(query, limit = 50) {
-  const response = await fetch(`/prompt_gallery/search?q=${encodeURIComponent(query)}&limit=${limit}`);
+export async function searchAll(query, limit = 50, signal) {
+  const response = await fetch(`/prompt_gallery/search?q=${encodeURIComponent(query)}&limit=${limit}`, { signal });
   if (!response.ok) {
     throw new Error('搜索失败');
   }
@@ -251,7 +263,7 @@ export function buildBreadcrumbPath(categoryId, categories) {
 
 // ============ Grouped Images ============
 
-export async function fetchGroupedImages({ prompt, prompts, search, filters, includeComfyOutput, groupBy } = {}) {
+export async function fetchGroupedImages({ prompt, prompts, search, filters, includeComfyOutput, groupBy, summary, group, offset, limit, favoritesOnly } = {}) {
   const params = new URLSearchParams();
   if (prompt) params.set('prompt', prompt);
   if (prompts && prompts.length > 0) params.set('prompts_json', JSON.stringify(prompts));
@@ -259,6 +271,11 @@ export async function fetchGroupedImages({ prompt, prompts, search, filters, inc
   if (filters && filters.length > 0) params.set('filters', JSON.stringify(filters));
   if (includeComfyOutput) params.set('include_comfy_output', '1');
   if (groupBy) params.set('group_by', groupBy);
+  if (summary) params.set('summary', '1');
+  if (group != null) params.set('group', group);
+  if (offset) params.set('offset', String(offset));
+  if (limit) params.set('limit', String(limit));
+  if (favoritesOnly) params.set('favorites_only', '1');
   const qs = params.toString();
   const url = `/prompt_gallery/images_grouped${qs ? '?' + qs : ''}`;
   const response = await fetch(url);
@@ -323,11 +340,10 @@ export async function exportCategory(categoryId, options = {}) {
   );
 }
 
-export async function importPrompts(file, categoryId, separateStorage = false) {
+export async function importPrompts(file, categoryId) {
   const formData = new FormData();
   formData.append('file', file);
   const params = new URLSearchParams({ categoryId });
-  if (separateStorage) params.set('separate', 'true');
   const response = await fetch(`/prompt_gallery/import?${params}`, {
     method: 'POST',
     body: formData,

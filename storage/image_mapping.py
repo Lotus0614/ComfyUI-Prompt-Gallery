@@ -1,397 +1,296 @@
 import json
+import threading
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Iterable, Iterator, List, Optional
 
-from ._config import write_json_atomic
-from ._json_store import SplitJsonStorage
+from ._db import DB_FILENAME, ensure_schema, get_database, json_dumps, json_loads
+
+_DELETE_CHUNK = 500
 
 
-class ImageMappingStorage(SplitJsonStorage):
-    """图片索引存储。Prompt 关联由 promptString 运行时匹配推导。"""
+def _fts_phrase(term: str) -> str:
+    """把用户输入转成 FTS5 phrase，避免被当成查询语法。"""
+    return '"' + term.replace('"', '""') + '"'
 
-    item_key = "mappings"
-    file_attr = "mappings_file"
-    glob_pattern = "*.images.json"
+
+def _like_pattern(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _term_clause(term: str):
+    """返回 (SQL 片段, 参数列表)；>=3 字符走 FTS trigram，短词回退 LIKE。"""
+    term = (term or "").strip()
+    if not term:
+        return None
+    if len(term) >= 3:
+        return (
+            "id IN (SELECT rowid FROM images_fts WHERE prompt_string MATCH ?)",
+            [_fts_phrase(term)],
+        )
+    return (
+        "prompt_string LIKE ? ESCAPE '\\'",
+        [_like_pattern(term)],
+    )
+
+
+def _row_to_mapping(row) -> dict:
+    mapping = {
+        "type": row["type"],
+        "imagePath": row["path"],
+    }
+    file_info = json_loads(row["file_info"], {})
+    mapping["fileInfo"] = file_info if isinstance(file_info, dict) else {}
+    if row["prompt_string"]:
+        mapping["promptString"] = row["prompt_string"]
+    if row["generate_prompt"] is not None:
+        mapping["generatePrompt"] = row["generate_prompt"]
+    return mapping
+
+
+def _normalize_generate_prompt(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _item_row(item: dict) -> tuple:
+    file_info = item.get("file_info") or item.get("fileInfo") or {}
+    if not isinstance(file_info, dict):
+        file_info = {}
+    prompt_string = item.get("prompt_string")
+    if prompt_string is None:
+        prompt_string = item.get("promptString") or ""
+    if prompt_string is None:
+        prompt_string = ""
+    if not isinstance(prompt_string, str):
+        prompt_string = str(prompt_string)
+    return (
+        item.get("image_path") or item.get("imagePath") or "",
+        item.get("mapping_type") or item.get("type") or "local",
+        int(file_info.get("createdAt") or 0),
+        int(file_info.get("size") or 0),
+        file_info.get("width"),
+        file_info.get("height"),
+        prompt_string,
+        _normalize_generate_prompt(item.get("generate_prompt", item.get("generatePrompt"))),
+        json_dumps(file_info),
+        item.get("source"),
+    )
+
+
+_INSERT_SQL = (
+    "INSERT INTO images(path,type,created_at,size,width,height,prompt_string,"
+    "generate_prompt,file_info,source) VALUES(?,?,?,?,?,?,?,?,?,?)"
+)
+
+# 与 builtin_date 的 extract 代码语义一致：UTC 日期，无效时间戳归入未分类。
+DATE_GROUP_EXPR = (
+    "COALESCE(CASE WHEN created_at=0 THEN '未分类' "
+    "ELSE strftime('%Y-%m-%d', created_at/1000, 'unixepoch') END, '未分类')"
+)
+
+
+class ImageMappingStorage:
+    """图片索引存储（SQLite）。Prompt 关联由 promptString 运行时匹配推导。"""
 
     def __init__(self, storage_dir: Path):
-        super().__init__(storage_dir)
-        self.storage_dir = storage_dir
-        self.mappings_file = storage_dir / "images.json"
-        self._idx_by_path = None  # imagePath -> mapping
-        self._ensure_storage_dir()
-
-    def _ensure_storage_dir(self):
-        """确保存储目录存在"""
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-
-        if not self.mappings_file.exists() and not self._has_split_files():
-            self._write_data({"mappings": []})
+        self.storage_dir = Path(storage_dir)
+        self._lock = threading.RLock()
+        self._db = get_database(self.storage_dir / DB_FILENAME)
+        ensure_schema(self._db)
 
     def _invalidate_cache(self):
-        super()._invalidate_cache()
-        self._idx_by_path = None
+        """SQLite 版本无内存缓存；保留方法供 clear_all_caches 调用。"""
+
+    # ---------- 通用查询 ----------
+    def _build_where(self, prompt_terms=None, search=None,
+                     exclude_comfy_output=False, only_favorites=False):
+        clauses, params = [], []
+        for term in list(prompt_terms or []) + ([search] if search else []):
+            clause = _term_clause(term)
+            if clause:
+                clauses.append(clause[0])
+                params.extend(clause[1])
+        if exclude_comfy_output:
+            clauses.append("external=0")
+        if only_favorites:
+            clauses.append("favorite=1")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def _build_filter_sql(self, prompt_terms=None, search=None,
+                          exclude_comfy_output=False, only_favorites=False):
+        where, params = self._build_where(
+            prompt_terms, search, exclude_comfy_output, only_favorites
+        )
+        return "SELECT * FROM images" + where + " ORDER BY id", params
+
+    def iter_mappings(self, prompt_terms=None, search=None,
+                      exclude_comfy_output=False, only_favorites=False) -> Iterator[dict]:
+        """
+        按条件逐行迭代映射（用于历史视图，避免一次性物化全部 dict）。
+
+        注意：迭代期间持有本存储的锁；不要在迭代过程中调用其它写方法。
+        """
+        sql, params = self._build_filter_sql(
+            prompt_terms, search, exclude_comfy_output, only_favorites
+        )
+        conn = self._db.connect()
+        with self._lock:
+            cursor = conn.execute(sql, params)
+            try:
+                for row in cursor:
+                    yield _row_to_mapping(row)
+            finally:
+                cursor.close()
 
     def get_all_mappings(self) -> List[dict]:
-        """获取所有映射关系（返回浅拷贝列表，避免调用方在锁外迭代内部活列表）"""
         with self._lock:
-            data = self._read_data()
-            return list(data.get("mappings", []))
+            rows = self._db.connect().execute(
+                "SELECT * FROM images ORDER BY id"
+            ).fetchall()
+        return [_row_to_mapping(r) for r in rows]
 
     def get_all_image_paths(self) -> set:
-        """获取所有已登记图片路径，用于导入去重。"""
         with self._lock:
-            data = self._read_data()
-            return {
-                mapping.get("imagePath")
-                for mapping in data.get("mappings", [])
-                if mapping.get("imagePath")
-            }
+            rows = self._db.connect().execute(
+                "SELECT DISTINCT path FROM images WHERE path != ''"
+            ).fetchall()
+        return {r[0] for r in rows}
 
-    def get_comfy_output_mappings(self) -> List[dict]:
-        """
-        读取 comfy_output*.images.json 中的映射（系统外导入、仅历史视图用）。
-
-        这些文件在 _glob_source_files 中被排除，不参与 prompt 关联/封面解析，
-        因此不会被 get_all_mappings / _read_data 读到。历史视图通过此方法按需读取，
-        独立于 _cache，每次现读（避免常驻数百 MB 缓存）。
-        """
-        results = []
-        for f in sorted(self.storage_dir.glob("comfy_output*.images.json")):
-            try:
-                with open(f, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                for m in data.get(self.item_key, []):
-                    m["_source_file"] = str(f)
-                    results.append(m)
-            except Exception as e:
-                print(f"[ImageMapping] 读取 {f.name} 失败: {e}")
-        return results
-
-    def get_comfy_output_image_paths(self) -> set:
-        """
-        读取 comfy_output*.images.json 中已登记的 imagePath 集合（按需现读，不进缓存）。
-        供 output 导入去重使用；普通读取仍保持对 comfy_output 分片的懒加载排除。
-        """
-        paths = set()
-        for f in sorted(self.storage_dir.glob("comfy_output*.images.json")):
-            try:
-                with open(f, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                for m in data.get(self.item_key, []):
-                    p = m.get("imagePath")
-                    if p:
-                        paths.add(p)
-            except Exception as e:
-                print(f"[ImageMapping] 读取 {f.name} 失败: {e}")
-        return paths
-
-    def append_comfy_output_mappings(self, items: List[dict], target_file: str) -> int:
-        """
-        向 comfy_output 分片追加映射：只读该分片文件、追加后原子重写该文件。
-        不经过 _read_data/_write_data 合并逻辑，避免把分片截断成只剩本批数据。
-        :param items: [{"image_path": str, "prompt_string": str, "file_info": dict, ...}, ...]
-        :param target_file: comfy_output 分片文件的绝对路径
-        :return: 成功追加数量
-        """
-        target_path = Path(target_file)
-        print(f"[ImageMapping] 追加 {len(items)} 个映射到 {target_path.name}...")
+    # ---------- 日期分组快路径 ----------
+    def group_counts_by_date(self, prompt_terms=None, search=None,
+                             exclude_comfy_output=False, only_favorites=False) -> List[dict]:
+        where, params = self._build_where(
+            prompt_terms, search, exclude_comfy_output, only_favorites
+        )
+        sql = (
+            f"SELECT {DATE_GROUP_EXPR} AS group_key, count(*) AS count, "
+            f"max(created_at) AS ts FROM images{where} GROUP BY group_key"
+        )
         with self._lock:
-            existing = []
-            if target_path.exists():
-                # 读取失败必须抛错中止，绝不能把分片覆盖成只剩新批次
-                with open(target_path, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                existing = data.get(self.item_key, [])
-
-            count = 0
-            for item in items:
-                mapping = {
-                    "type": item.get("mapping_type", "local"),
-                    "imagePath": item["image_path"],
-                    "fileInfo": item.get("file_info") or {},
-                }
-                prompt_string = item.get("prompt_string") or ", ".join(item.get("prompt_values") or [])
-                if prompt_string:
-                    mapping["promptString"] = prompt_string
-                if item.get("generate_prompt") is not None:
-                    gp = item["generate_prompt"]
-                    mapping["generatePrompt"] = json.dumps(gp, ensure_ascii=False) if isinstance(gp, (dict, list)) else gp
-                existing.append(mapping)
-                count += 1
-
-            write_json_atomic(target_path, {self.item_key: existing})
-            print(f"[ImageMapping] {target_path.name} 追加完成: {count} 个")
-            return count
-
-    def add_mapping(self, image_path: str, prompt_values: Optional[List[str]] = None,
-                    file_info: Optional[dict] = None, prompt_string: str = "",
-                    generate_prompt=None, mapping_type: str = "local",
-                    target_file: Optional[str] = None):
-        """
-        添加图片索引记录。prompt_values 仅兼容旧调用，用于 promptString 兜底。
-        :param image_path: 图片相对路径或远程URL
-        :param prompt_values: 旧关联Prompt值列表；不再持久化为 prompts
-        :param file_info: 文件信息 {createdAt, size, type, width, height}
-        :param prompt_string: 提示词字符串
-        :param generate_prompt: 生成时的prompt dict
-        :param mapping_type: 'local' 或 'remote'
-        """
-        import time
-
-        with self._lock:
-            mapping = {
-                "type": mapping_type,
-                "imagePath": image_path,
-            }
-
-            if file_info:
-                mapping["fileInfo"] = file_info
-            else:
-                mapping["fileInfo"] = {}
-
-            final_prompt_string = prompt_string or ", ".join(prompt_values or [])
-            if final_prompt_string:
-                mapping["promptString"] = final_prompt_string
-
-            if generate_prompt is not None:
-                mapping["generatePrompt"] = json.dumps(generate_prompt, ensure_ascii=False) if isinstance(generate_prompt, (dict, list)) else generate_prompt
-
-            if target_file:
-                mapping["_source_file"] = target_file
-
-            data = self._read_data()
-            data["mappings"].append(mapping)
-            self._write_data(data)
-
-            return mapping
-
-    def add_mappings_import(self, items: List[dict], target_file: Optional[str] = None) -> int:
-        """
-        导入批量添加映射（一次读写）
-        :param items: [{"image_path": str, "prompt_string": str, "file_info": dict, "mapping_type": str}, ...]
-        :param target_file: 分离存储目标文件
-        :return: 成功添加数量
-        """
-        print(f"[ImageMapping] 批量导入 {len(items)} 个映射...")
-        with self._lock:
-            data = self._read_data()
-            count = 0
-            for item in items:
-                mapping = {
-                    "type": item.get("mapping_type", "local"),
-                    "imagePath": item["image_path"],
-                    "fileInfo": item.get("file_info") or {},
-                }
-                prompt_string = item.get("prompt_string") or ", ".join(item.get("prompt_values") or [])
-                if prompt_string:
-                    mapping["promptString"] = prompt_string
-                if item.get("generate_prompt") is not None:
-                    gp = item["generate_prompt"]
-                    mapping["generatePrompt"] = json.dumps(gp, ensure_ascii=False) if isinstance(gp, (dict, list)) else gp
-                if target_file:
-                    mapping["_source_file"] = target_file
-                data["mappings"].append(mapping)
-                count += 1
-            self._write_data(data)
-            print(f"[ImageMapping] 映射导入完成: {count} 个")
-            return count
-
-    def add_mappings_batch(self, items: List[dict]) -> int:
-        """
-        批量添加映射（一次读写），用于 SaveToGallery 多图保存
-        :param items: [{"image_path", "file_info", "prompt_string", "generate_prompt"}, ...]
-        :return: 成功添加数量
-        """
-        with self._lock:
-            data = self._read_data()
-            count = 0
-            for item in items:
-                mapping = {
-                    "type": "local",
-                    "imagePath": item["image_path"],
-                    "fileInfo": item.get("file_info") or {},
-                }
-                prompt_string = item.get("prompt_string") or ", ".join(item.get("prompt_values") or [])
-                if prompt_string:
-                    mapping["promptString"] = prompt_string
-                if item.get("generate_prompt") is not None:
-                    gp = item["generate_prompt"]
-                    mapping["generatePrompt"] = json.dumps(gp, ensure_ascii=False) if isinstance(gp, (dict, list)) else gp
-                data["mappings"].append(mapping)
-                count += 1
-            self._write_data(data)
-            return count
-
-    def get_mappings_by_prompt(self, prompt_value: str) -> List[dict]:
-        """
-        获取 promptString 中包含指定Prompt值的所有图片索引。
-        :param prompt_value: Prompt值
-        :return: 图片索引列表
-        """
-        query = (prompt_value or "").lower()
-        if not query:
-            return []
-        mappings = self.get_all_mappings()
+            rows = self._db.connect().execute(sql, params).fetchall()
         return [
-            m for m in mappings
-            if query in (m.get("promptString") or "").lower()
+            {"date": r["group_key"], "count": r["count"], "timestamp": r["ts"] or 0}
+            for r in rows
         ]
 
-    def _build_path_index(self):
-        """构建 imagePath 索引（懒加载）"""
-        data = self._read_data()
-        self._idx_by_path = {}
-        for m in data.get("mappings", []):
-            path = m.get("imagePath")
-            if path:
-                self._idx_by_path[path] = m
-
-    def get_mappings_by_image(self, image_path: str) -> Optional[dict]:
-        """根据图片路径获取映射（O(1) 索引查找）"""
+    def group_count_by_date(self, group_key, prompt_terms=None, search=None,
+                            exclude_comfy_output=False, only_favorites=False) -> dict:
+        where, params = self._build_where(
+            prompt_terms, search, exclude_comfy_output, only_favorites
+        )
+        clause = f"({DATE_GROUP_EXPR}) = ?"
+        where = (where + " AND " if where else " WHERE ") + clause
+        params.append(group_key)
         with self._lock:
-            if self._idx_by_path is None:
-                self._build_path_index()
-            return self._idx_by_path.get(image_path)
+            row = self._db.connect().execute(
+                f"SELECT count(*) AS count, max(created_at) AS ts FROM images{where}",
+                params,
+            ).fetchone()
+        return {"count": row["count"], "timestamp": row["ts"] or 0}
 
-    def delete_mappings_by_images(self, image_paths: List[str]) -> List[dict]:
-        """
-        统一删除图片映射：主索引（含已启用分片）+ comfy_output 分片，一次锁。
-        单删/批量删共用此入口，保证所有来源的映射都被清理。
-        :return: 被删除的映射列表
-        """
-        path_set = {path for path in image_paths if path}
-        if not path_set:
-            return []
-
-        removed = []
+    def iter_date_group_items(self, prompt_terms=None, search=None,
+                              exclude_comfy_output=False, only_favorites=False,
+                              group_key=None, offset=0, limit=None) -> Iterator[dict]:
+        """按日期分组逐行返回 {groupKey,path,type,createdAt,size}，按时间倒序。"""
+        where, params = self._build_where(
+            prompt_terms, search, exclude_comfy_output, only_favorites
+        )
+        if group_key is not None:
+            extra = f"({DATE_GROUP_EXPR}) = ?"
+            where = (where + " AND " if where else " WHERE ") + extra
+            params.append(group_key)
+        sql = (
+            f"SELECT {DATE_GROUP_EXPR} AS group_key, path, type, created_at, size "
+            f"FROM images{where} ORDER BY created_at DESC, id DESC"
+        )
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+        conn = self._db.connect()
         with self._lock:
-            # 主索引 + 已启用分片（一次读写）
-            data = self._read_data()
-            kept = []
-            for mapping in data["mappings"]:
-                if mapping.get("imagePath") in path_set:
-                    removed.append(mapping)
-                else:
-                    kept.append(mapping)
-            if removed:
-                data["mappings"] = kept
-                self._write_data(data)
-
-            # comfy_output 分片（懒加载、普通读取排除）：逐个现读并原子重写该分片
-            removed.extend(self._delete_comfy_output_mappings(path_set))
-
-        return removed
-
-    def _delete_comfy_output_mappings(self, path_set: set) -> List[dict]:
-        """
-        从 comfy_output*.images.json 分片中删除匹配 imagePath 的映射。
-        只读该分片文件、过滤后原子重写，不经过合并读写（对齐 append_comfy_output_mappings）。
-        :return: 被删除的映射列表
-        """
-        removed = []
-        for f in sorted(self.storage_dir.glob("comfy_output*.images.json")):
+            cursor = conn.execute(sql, params)
             try:
-                with open(f, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-            except Exception as e:
-                print(f"[ImageMapping] 读取 {f.name} 失败: {e}")
-                continue
+                for row in cursor:
+                    yield {
+                        "groupKey": row["group_key"],
+                        "path": row["path"],
+                        "type": row["type"],
+                        "savedAt": row["created_at"],
+                        "size": row["size"],
+                    }
+            finally:
+                cursor.close()
 
-            kept = []
-            for mapping in data.get(self.item_key, []):
-                if mapping.get("imagePath") in path_set:
-                    removed.append(mapping)
-                else:
-                    kept.append(mapping)
-
-            if len(kept) < len(data.get(self.item_key, [])):
-                write_json_atomic(f, {self.item_key: kept})
-
-        return removed
-
-    def cleanup_missing_local_mappings(self, output_dir: Path, sample_limit: int = 20) -> dict:
-        """
-        删除本地文件已不存在的图片映射。远程图片映射不会被处理。
-        :return: {"removed": int, "scanned": int, "samples": [imagePath, ...], "bySource": {filename: count}}
-        """
-        def is_remote(mapping: dict) -> bool:
-            image_path = mapping.get("imagePath") or ""
-            mapping_type = mapping.get("type", "")
-            return mapping_type == "remote" or image_path.startswith("http://") or image_path.startswith("https://")
+    # ---------- 新增 ----------
+    def add_mapping(self, image_path: str, prompt_values: Optional[List[str]] = None,
+                    file_info: Optional[dict] = None, prompt_string: str = "",
+                    generate_prompt=None, mapping_type: str = "local") -> dict:
+        file_info = file_info or {}
+        final_prompt_string = prompt_string or ", ".join(prompt_values or [])
+        mapping = {
+            "type": mapping_type,
+            "imagePath": image_path,
+            "fileInfo": file_info,
+        }
+        if final_prompt_string:
+            mapping["promptString"] = final_prompt_string
+        if generate_prompt is not None:
+            mapping["generatePrompt"] = _normalize_generate_prompt(generate_prompt)
 
         with self._lock:
-            data = self._read_data()
-            mappings = data.get("mappings", [])
-            kept = []
-            removed = 0
-            scanned = 0
-            samples = []
-            by_source = {}
+            conn = self._db.connect()
+            with conn:
+                conn.execute(_INSERT_SQL, (
+                    image_path, mapping_type,
+                    int(file_info.get("createdAt") or 0),
+                    int(file_info.get("size") or 0),
+                    file_info.get("width"), file_info.get("height"),
+                    final_prompt_string,
+                    mapping.get("generatePrompt"),
+                    json_dumps(file_info), None,
+                ))
+        return mapping
 
-            for mapping in mappings:
-                image_path = mapping.get("imagePath") or ""
-                source_file = mapping.get("_source_file") or str(self.primary_file)
-
-                if is_remote(mapping):
-                    kept.append(mapping)
-                    continue
-
-                scanned += 1
-                exists = bool(image_path) and (Path(output_dir) / image_path).exists()
-                if exists:
-                    kept.append(mapping)
-                    continue
-
-                removed += 1
-                source_name = Path(source_file).name
-                by_source[source_name] = by_source.get(source_name, 0) + 1
-                if len(samples) < sample_limit:
-                    samples.append(image_path or "(empty imagePath)")
-
-            if removed:
-                data["mappings"] = kept
-                self._write_data(data)
-
-            return {
-                "removed": removed,
-                "scanned": scanned,
-                "samples": samples,
-                "bySource": by_source,
-            }
-
-    def update_mapping(self, image_path: str, prompt_values: Optional[List[str]] = None,
-                       file_info: Optional[dict] = None, prompt_string: Optional[str] = None) -> bool:
-        """
-        更新图片映射
-        :param image_path: 图片路径
-        :param prompt_values: 旧接口兼容参数；不再写入 prompts
-        :param file_info: 可选的文件信息更新（合并）
-        :param prompt_string: 可选的prompt_string更新
-        :return: 是否更新成功
-        """
+    def add_mappings_import(self, items: List[dict]) -> int:
+        if not items:
+            return 0
+        rows = [_item_row(i) for i in items]
         with self._lock:
-            data = self._read_data()
+            conn = self._db.connect()
+            with conn:
+                conn.executemany(_INSERT_SQL, rows)
+        return len(rows)
 
-            for mapping in data["mappings"]:
-                if mapping.get("imagePath") == image_path:
-                    if file_info is not None:
-                        mapping.setdefault("fileInfo", {})
-                        mapping["fileInfo"] = {**mapping["fileInfo"], **file_info}
-                    if prompt_string is not None:
-                        mapping["promptString"] = prompt_string
-                    elif prompt_values is not None:
-                        mapping["promptString"] = ", ".join(prompt_values)
-                    self._write_data(data)
-                    return True
+    def add_mappings_batch(self, items: List[dict], source: Optional[str] = None) -> int:
+        if not items:
+            return 0
+        rows = []
+        for item in items:
+            row = list(_item_row(item))
+            row[9] = row[9] or source
+            rows.append(tuple(row))
+        with self._lock:
+            conn = self._db.connect()
+            with conn:
+                conn.executemany(_INSERT_SQL, rows)
+        return len(rows)
 
-            return False
+    # ---------- 按 Prompt 匹配 ----------
+    def get_mappings_by_prompt(self, prompt_value: str) -> List[dict]:
+        if not (prompt_value or "").strip():
+            return []
+        return list(self.iter_mappings(prompt_terms=[prompt_value]))
 
-    def build_prompt_index_for_values(self, prompt_values: List[str]) -> Dict[str, List[dict]]:
-        """为指定 prompt value 列表按 promptString 包含关系构建索引。"""
+    def build_prompt_index_for_values(self, prompt_values: List[str]) -> dict:
         values = [v for v in prompt_values if v]
         lowered = [(v, v.lower()) for v in values]
-        index: Dict[str, List[dict]] = {v: [] for v in values}
-        for mapping in self.get_all_mappings():
+        index = {v: [] for v in values}
+        if not lowered:
+            return index
+        for mapping in self.iter_mappings():
             prompt_string = (mapping.get("promptString") or "").lower()
             if not prompt_string:
                 continue
@@ -399,3 +298,114 @@ class ImageMappingStorage(SplitJsonStorage):
                 if query in prompt_string:
                     index[value].append(mapping)
         return index
+
+    # ---------- 按路径 ----------
+    def get_mappings_by_image(self, image_path: str) -> Optional[dict]:
+        with self._lock:
+            row = self._db.connect().execute(
+                "SELECT * FROM images WHERE path=? ORDER BY id DESC LIMIT 1",
+                (image_path,),
+            ).fetchone()
+        return _row_to_mapping(row) if row else None
+
+    def update_mapping(self, image_path: str, prompt_values: Optional[List[str]] = None,
+                       file_info: Optional[dict] = None,
+                       prompt_string: Optional[str] = None) -> bool:
+        with self._lock:
+            conn = self._db.connect()
+            with conn:
+                row = conn.execute(
+                    "SELECT * FROM images WHERE path=? ORDER BY id LIMIT 1",
+                    (image_path,),
+                ).fetchone()
+                if not row:
+                    return False
+                sets, params = [], []
+                if file_info is not None:
+                    merged = json_loads(row["file_info"], {})
+                    merged.update(file_info or {})
+                    sets.extend(["file_info=?", "width=?", "height=?", "size=?", "created_at=?"])
+                    params.extend([
+                        json_dumps(merged), merged.get("width"), merged.get("height"),
+                        int(merged.get("size") or 0), int(merged.get("createdAt") or 0),
+                    ])
+                if prompt_string is not None:
+                    sets.append("prompt_string=?")
+                    params.append(prompt_string)
+                elif prompt_values is not None:
+                    sets.append("prompt_string=?")
+                    params.append(", ".join(prompt_values))
+                if sets:
+                    params.append(row["id"])
+                    conn.execute(f"UPDATE images SET {', '.join(sets)} WHERE id=?", params)
+        return True
+
+    # ---------- 删除 ----------
+    def delete_mappings_by_images(self, image_paths: List[str]) -> List[dict]:
+        path_set = {p for p in image_paths if p}
+        if not path_set:
+            return []
+        removed = []
+        paths = list(path_set)
+        with self._lock:
+            conn = self._db.connect()
+            with conn:
+                for start in range(0, len(paths), _DELETE_CHUNK):
+                    chunk = paths[start:start + _DELETE_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM images WHERE path IN ({placeholders})", chunk
+                    ).fetchall()
+                    removed.extend(_row_to_mapping(r) for r in rows)
+                    conn.execute(
+                        f"DELETE FROM images WHERE path IN ({placeholders})", chunk
+                    )
+        return removed
+
+    def cleanup_missing_local_mappings(self, output_dir: Path, sample_limit: int = 20) -> dict:
+        def is_remote(mapping: dict) -> bool:
+            image_path = mapping.get("imagePath") or ""
+            mapping_type = mapping.get("type", "")
+            return (mapping_type == "remote"
+                    or image_path.startswith("http://")
+                    or image_path.startswith("https://"))
+
+        output_dir = Path(output_dir)
+        removed = 0
+        scanned = 0
+        samples = []
+        by_source = {}
+        to_delete = []
+
+        with self._lock:
+            conn = self._db.connect()
+            cursor = conn.execute("SELECT id,path,type,source FROM images")
+            for row in cursor:
+                image_path = row["path"] or ""
+                mapping = {"imagePath": image_path, "type": row["type"] or ""}
+                if is_remote(mapping):
+                    continue
+                scanned += 1
+                if image_path and (output_dir / image_path).exists():
+                    continue
+                removed += 1
+                to_delete.append(row["id"])
+                source_name = Path(row["source"]).name if row["source"] else "unknown"
+                by_source[source_name] = by_source.get(source_name, 0) + 1
+                if len(samples) < sample_limit:
+                    samples.append(image_path or "(empty imagePath)")
+            cursor.close()
+
+            if to_delete:
+                with conn:
+                    for start in range(0, len(to_delete), _DELETE_CHUNK):
+                        chunk = to_delete[start:start + _DELETE_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        conn.execute(f"DELETE FROM images WHERE id IN ({placeholders})", chunk)
+
+        return {
+            "removed": removed,
+            "scanned": scanned,
+            "samples": samples,
+            "bySource": by_source,
+        }

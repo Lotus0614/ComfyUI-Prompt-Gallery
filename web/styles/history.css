@@ -445,6 +445,24 @@
   transform: scale(1.1);
 }
 
+/* 分页模式：分组内继续加载 */
+.image-group-load-more {
+  display: block;
+  margin: 8px auto 4px;
+  padding: 6px 16px;
+  border: 1px solid var(--g-border);
+  border-radius: 6px;
+  background: var(--g-bg-secondary);
+  color: var(--g-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.image-group-load-more:hover {
+  color: var(--g-text);
+  border-color: var(--g-accent);
+}
+
 /* ============ 响应式 ============ */
 @media (max-width: 768px) {
   .date-sidebar {

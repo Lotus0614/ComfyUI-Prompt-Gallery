@@ -6,8 +6,8 @@
 
 当前数据模型不再维护 Image 到 Prompt 的强映射，核心规则如下：
 
-1. Prompt 以 `(categoryId, value)` 标识，独立存储在 `prompts.json`。
-2. Image 独立存储在 `images.json`，只保存图片路径、`promptString`、生成信息和文件信息。
+1. Prompt 以 `(categoryId, value)` 标识，存储在 SQLite 的 `prompts` 表。
+2. Image 存储在 SQLite 的 `images` 表，只保存图片路径、`promptString`、生成信息和文件信息。
 3. 查询某个 Prompt 的图片时，在运行时判断 Prompt `value` 是否包含在图片的 `promptString` 中。
 4. `coverImageId` 是 Prompt 上的持久化封面路径，用于列表快速展示，不代表图片归属关系。
 5. `imageCount` 不再读取或维护；旧数据中的字段可以保留，但不是有效数据源。
@@ -43,7 +43,7 @@ Prompt 选择节点
                                            |
                                            +--> 同步保存 PNG
                                            |
-                                           +--> 后台批量登记 images.json
+                                           +--> 后台批量登记图片索引（SQLite）
                                            |
                                            +--> 后台匹配 Prompt 并补空封面
 
@@ -283,19 +283,17 @@ prompt.value.lower() in image.promptString.lower()
 - 当前分类直属子分类。
 - Prompt 上持久化的 `coverImageId`。
 
-列表不扫描 `images.json`，也不计算图片数量。进入 Prompt 详情后才查询图片。
+列表不扫描 `images` 表，也不计算图片数量。进入 Prompt 详情后才查询图片。
 
 ### 5.3 历史分组
 
-历史图片查询会：
+历史图片查询由 SQLite 执行：
 
-1. 加载图片索引。
-2. 按 `promptString` 执行 Prompt、搜索和自定义筛选。
-3. 通过所选图片字段的 `extractCode` 计算分组值。
-4. 组内和分组均按降序排列，`未分类` 固定在最后。
-5. 构建完整 JSON 响应。
-
-`comfy_output*.images.json` 默认不进入普通图片查询，只有历史视图显式启用时才按需加载。
+1. 在 `images` 表上按 `promptString`（FTS5 trigram 索引）过滤 Prompt、搜索词；自定义筛查仍逐条执行。
+2. 默认日期分组走 SQL 分组快路径；其它分组字段通过对应 `extractCode` 计算。
+3. 支持 `summary=1`（只返回分组与计数）和 `group=<分组> + offset/limit`（组内翻页），不再一次性返回全部图片。
+4. 列表项不包含 `promptString`；组内和分组均按降序排列，`未分类` 固定在最后。
+5. `include_comfy_output` 控制是否包含 `source` 为 `comfy_output` 的记录。
 
 ## 六、导入流程
 
@@ -320,12 +318,12 @@ ZIP v1 和 v2 均以 `promptString` 作为图片关联来源。兼容旧包时�
 
 后端流程：
 
-1. 调用 `get_all_image_paths()` 构建路径集合，用相对 `output` 的 `imagePath` 去重。
+1. 调用 `get_all_image_paths()` 从数据库构建路径集合，用相对 `output` 的 `imagePath` 去重。
 2. 使用 `os.scandir` 递归扫描白名单或黑名单目录。
 3. 每 500 张组成一批，最多并发 10 个线程读取文件信息和 PNG `prompt`。
-4. 批量写入 `comfy_output.images.json`。
+4. 批量写入 `images` 表，`source` 标记为 `comfy_output`。
 
-这类索引的 `promptString` 留空，生成信息保存在 `generatePrompt`，后续由图片自定义字段解析。该分片只用于历史视图，不参与 Prompt 图片匹配或封面回填。
+这类索引的 `promptString` 留空，生成信息保存在 `generatePrompt`，后续由图片自定义字段解析。它与普通图片统一存储；历史视图可用「展示画廊外图片」开关按 `source` 过滤。
 
 前后端 SSE 公共封装分别位于：
 
@@ -355,32 +353,34 @@ ZIP v1 和 v2 均以 `promptString` 作为图片关联来源。兼容旧包时�
 2. 旧图片 schema 到 `images.json` 的迁移。
 3. 对缺少 `promptString` 的旧图片索引，从 `prompts` 或 `promptIds` 生成逗号分隔文本。
 4. 将旧组合按 `value = outputContent`、`name = 组合名称` 转成普通 Prompt；空输出回退为成员逗号拼接，同分类同 value 只补空封面。
+5. 将迁移后的 JSON 一次性导入 SQLite：单事务、完成标记、计数与提示词字符数校验；损坏/截断的分片会逐条抢救。
 
 组合迁移完成后删除旧组合文件。旧工作流中的组合 ID 不做兼容，图片索引也不会因迁移而改写。
 
-迁移完成后写入 `.migration_version`，后续启动不重复执行。旧 `imageCount` 可以保留，但系统不再读取、更新或迁移它。
+JSON 结构迁移完成后写入 `.migration_version`；SQLite 导入在自己的事务中写入完成标记，二者互不影响。导入完成后 JSON 文件保留为冷备份。旧 `imageCount` 可以保留，但系统不再读取、更新或迁移它。
 
 ## 九、存储与并发
 
-默认存储目录为 ComfyUI 的 `user/default/prompt_gallery`：
+默认存储目录为 ComfyUI 的 `user/default/prompt_gallery`。所有活动数据位于 `prompt_gallery.db`（SQLite，WAL 模式）：Prompt、分类、图片索引、收藏、图片字段、自定义筛选器和设置项。
 
-| 文件 | 内容 |
+主要表与索引：
+
+| 表 | 内容 |
 | --- | --- |
-| `prompts.json` / `*.prompts.json` | Prompt |
-| `categories.json` / `*.categories.json` | 分类 |
-| `images.json` / `*.images.json` | 普通图片索引 |
-| `comfy_output*.images.json` | 仅历史视图使用的 Output 导入索引 |
-| `image_fields.json` | 图片自定义字段 |
-| `custom_filters.json` | 自定义筛选器 |
+| `prompts` / `prompts_fts` | Prompt 与全库搜索索引（trigram） |
+| `categories` | 分类树 |
+| `images` / `images_fts` | 图片索引、收藏字段、提示词搜索索引（trigram） |
+| `image_fields` | 图片自定义字段 |
+| `custom_filters` | 自定义筛选器 |
+| `meta` | 设置项与迁移标记 |
 
-`SplitJsonStorage` 的行为：
+旧的 `*.prompts.json` / `*.images.json` / `*.categories.json` 等文件在导入后仅作为冷备份保留，可手动删除；它们仍是导入/导出的交换格式。
 
-- 主文件与已启用分片合并读取。
-- 读取结果缓存在内存，写入后统一失效。
-- 每个 Storage 使用线程锁保护读改写。
-- 批量操作尽量在一次锁和一次文件写入中完成。
-- `_source_file` 只用于决定回写分片，不会持久化到 JSON。
-- `comfy_output` 分片从普通 glob 读取中排除，避免大文件常驻缓存。
+并发行为：
+
+- 每个线程复用自己的 SQLite 连接，各 Storage 用线程锁保护读改写。
+- 批量操作在单个事务中完成，不再有「一次锁 + 一次整文件重写」的写放大。
+- 历史列表的分组、计数、收藏和分页过滤都在 SQL 中完成。
 
 ## 十、关键不变量
 
@@ -390,5 +390,5 @@ ZIP v1 和 v2 均以 `promptString` 作为图片关联来源。兼容旧包时�
 2. `SaveToGallery.prompt_string` 必须保持必填，保存失败与后台索引失败必须可区分。
 3. 列表接口不能为了图片数量或封面扫描全部图片索引。
 4. `coverImageId` 只在为空时自动补齐，用户设置的封面不能被后台任务覆盖。
-5. 批量写入必须复用 Storage 的批处理方法，避免每张图片重复读写 JSON。
-6. Output 导入分片不能进入普通 Prompt 匹配和封面回填路径。
+5. 批量写入必须复用 Storage 的批处理方法，避免逐条事务。
+6. 历史列表接口不应下发 `promptString`；分页相关的过滤（收藏、外部来源、搜索）必须在 SQL 中完成。
