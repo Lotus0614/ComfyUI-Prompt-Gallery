@@ -9,6 +9,8 @@ from .category import CategoryStorage
 from .custom_filter import CustomFilterStorage
 from .image_field import ImageFieldStorage
 from .image_favorite import ImageFavoriteStorage
+from ._db import DB_FILENAME
+from ._json_import import ensure_json_imported
 from .migration import (
     migrate_prompt_data,
     migrate_to_prompt_schema,
@@ -48,7 +50,8 @@ def _resolve_storage_dir() -> Path:
 
     # 新目录已有数据，直接使用（含旧格式兼容 + 分片文件检测）
     new_has_data = (
-        (new_storage_dir / "prompts.json").exists()
+        (new_storage_dir / DB_FILENAME).exists()
+        or (new_storage_dir / "prompts.json").exists()
         or (new_storage_dir / "image_prompts.json").exists()
         or (new_storage_dir / "images.json").exists()
         or (new_storage_dir / "categories.json").exists()
@@ -113,7 +116,7 @@ def _resolve_storage_dir() -> Path:
 _STARTUP_MIGRATION_VERSION = 2
 
 
-def _run_startup_migrations(storage_dir: Path) -> None:
+def _run_startup_migrations(storage_dir: Path, ignore_marker: bool = False) -> None:
     """
     启动时执行的一次性数据迁移。
 
@@ -126,7 +129,7 @@ def _run_startup_migrations(storage_dir: Path) -> None:
 
     marker = storage_dir / ".migration_version"
     try:
-        if marker.exists():
+        if marker.exists() and not ignore_marker:
             with open(marker, "r", encoding="utf-8") as f:
                 content = f.read().strip()
             if content and int(content) >= _STARTUP_MIGRATION_VERSION:
@@ -186,15 +189,12 @@ def get_storage() -> Tuple[PromptStorage, ImageMappingStorage, CategoryStorage]:
         # 启动迁移（带版本标记，只跑一次；排除了会导致卡死的 cover 迁移）
         _run_startup_migrations(storage_dir)
 
+        # JSON → SQLite 一次性导入（幂等，带完成标记）
+        ensure_json_imported(storage_dir)
+
         prompt_storage = PromptStorage(storage_dir)
         mapping_storage = ImageMappingStorage(storage_dir)
         category_storage = CategoryStorage(storage_dir)
-
-        # 自动迁移现有Prompt数据（旧版本兼容）
-        try:
-            migrate_prompt_data(prompt_storage)
-        except Exception as e:
-            print(f"Warning: Failed to migrate prompt data: {e}")
 
         _storage_instances = (prompt_storage, mapping_storage, category_storage)
 
@@ -211,6 +211,7 @@ def get_custom_filter_storage() -> CustomFilterStorage:
         if _custom_filter_instance is not None:
             return _custom_filter_instance
         storage_dir = _resolve_storage_dir()
+        ensure_json_imported(storage_dir)
         _custom_filter_instance = CustomFilterStorage(storage_dir)
         return _custom_filter_instance
 
@@ -225,6 +226,7 @@ def get_image_field_storage() -> ImageFieldStorage:
         if _image_field_instance is not None:
             return _image_field_instance
         storage_dir = _resolve_storage_dir()
+        ensure_json_imported(storage_dir)
         _image_field_instance = ImageFieldStorage(storage_dir)
         return _image_field_instance
 
@@ -239,6 +241,7 @@ def get_image_favorite_storage() -> ImageFavoriteStorage:
         if _image_favorite_instance is not None:
             return _image_favorite_instance
         storage_dir = _resolve_storage_dir()
+        ensure_json_imported(storage_dir)
         _image_favorite_instance = ImageFavoriteStorage(storage_dir)
         return _image_favorite_instance
 
@@ -254,4 +257,7 @@ def clear_all_caches():
     for extra in (_custom_filter_instance, _image_field_instance, _image_favorite_instance):
         if extra is not None:
             with extra._lock:
-                extra._cache = None
+                if hasattr(extra, "_invalidate_cache"):
+                    extra._invalidate_cache()
+                if hasattr(extra, "_cache"):
+                    extra._cache = None

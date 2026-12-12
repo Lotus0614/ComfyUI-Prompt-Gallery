@@ -8,7 +8,6 @@ from . import prompts
 from . import images
 from . import import_export
 from . import batch
-from . import migration
 from . import history
 from . import init
 from . import import_output

@@ -34,21 +34,30 @@ prompt.value.lower() in image.promptString.lower()
 
 ### Storage
 
-`storage.get_storage()` returns:
+All active data lives in one SQLite database, `prompt_gallery.db` (WAL mode), in the storage directory. `storage.get_storage()` returns:
 
 ```python
 (PromptStorage, ImageMappingStorage, CategoryStorage)
 ```
 
-| Module | Main file | Shards | Responsibility |
-| --- | --- | --- | --- |
-| `storage/prompt.py` | `prompts.json` | `*.prompts.json` | Prompt CRUD, indexes, cover updates |
-| `storage/image_mapping.py` | `images.json` | `*.images.json` | Image index and promptString matching |
-| `storage/category.py` | `categories.json` | `*.categories.json` | Category tree and CRUD |
+| Module | Table(s) | Responsibility |
+| --- | --- | --- |
+| `storage/_db.py` | - | connection registry, schema, meta helpers |
+| `storage/prompt.py` | `prompts` | Prompt CRUD and cover updates |
+| `storage/image_mapping.py` | `images`, `images_fts` | image index, promptString matching, history grouping |
+| `storage/category.py` | `categories` | category tree and CRUD |
+| `storage/image_favorite.py` | `images.favorite` | favorites (orphan paths kept in `meta`) |
+| `storage/custom_filter.py` | `custom_filters` | user-defined image filters |
+| `storage/image_field.py` | `image_fields` | extracted image fields |
 
-`SplitJsonStorage` merges the main file and enabled shards, caches parsed data, and preserves `_source_file` only in memory to route writes back to the source shard.
+Key details:
 
-`comfy_output*.images.json` is intentionally excluded from normal image mapping reads. History view loads it explicitly when requested.
+- `images.prompt_string` is indexed with FTS5's trigram tokenizer (`images_fts`). Terms with 3+ characters use `MATCH`; shorter terms fall back to `LIKE`.
+- Prompt search uses the same scheme: `prompts.search_text` (lowercased value/name/alias) is indexed by `prompts_fts`, so cross-category search in the gallery and prompt selector stays fast.
+- Favorites are the indexed `images.favorite` column, not a separate table, so filtering works with pagination.
+- `images.external` is a generated column derived from `source`, so excluding `comfy_output` imports stays index-backed.
+- There is no shard/split-file routing anymore. `storage/_json_import.py` imports legacy JSON once, in a single transaction with a completion marker and count/character verification. Corrupt or truncated shards are salvaged object by object.
+- JSON files are kept on disk as a cold backup after import, and remain the import/export format (`IMPORT_FORMAT.md`).
 
 ### Routes
 
@@ -58,11 +67,11 @@ prompt.value.lower() in image.promptString.lower()
 | `routes/prompts.py` | Prompt CRUD, copy, search, batch resolve, detail image lookup |
 | `routes/categories.py` | Category CRUD and movement |
 | `routes/images.py` | Image registration, deletion, restore, metadata |
-| `routes/history.py` | Grouped history image query |
+| `routes/history.py` | Grouped history query; SQL date fast path, summary and per-group paging |
 | `routes/import_export.py` | ZIP and local image import/export |
 | `routes/import_output.py` | SSE-based ComfyUI output indexing |
 | `routes/batch.py` | Batch delete, move, and copy |
-| `routes/settings.py` | Storage shards, backups, cleanup, cover backfill, FAQ |
+| `routes/settings.py` | Database info, backups, cleanup, cover backfill, FAQ |
 | `routes/custom_filters.py` | User-defined image filters |
 | `routes/image_fields.py` | Extracted image fields and grouping |
 
@@ -70,9 +79,11 @@ Shared SSE helpers are in `routes/_sse.py`; the frontend client is `web/services
 
 ### Startup migrations
 
-`storage/_resolve.py` runs versioned migrations once before storage singletons are created. Migrations must be idempotent and must not perform full image scans during normal startup.
+`storage/_resolve.py` first runs the legacy JSON migrations once (version marker), then `ensure_json_imported()` moves that data into SQLite. Migrations must be idempotent and must not perform full image scans during normal startup.
 
-The current legacy data migration converts old grouped Prompt records into normal Prompt records, preserves category/name/cover/createdAt/metadata, merges duplicate `(categoryId, value)` records by only filling an empty cover, and removes the legacy files after Prompt writes succeed.
+The JSON import is transactional: it reads the main files plus enabled shards (always including `comfy_output*.images.json`), merges duplicate Prompts while keeping a non-empty cover, writes a completion marker in the same transaction, and rolls back on failure. A failed import retries on the next start; a completed import is never repeated.
+
+Backups copy the SQLite database with SQLite's backup API. Applying an old JSON-only backup copies those files back, reruns the JSON migrations, and rebuilds the database.
 
 Cover backfill is manual from Settings because it scans normal image mappings. It uses `pyahocorasick` and does not overwrite existing covers.
 
@@ -138,9 +149,11 @@ See `IMPORT_FORMAT.md`. Legacy v2 fields outside the current schema are ignored.
 ## Performance rules
 
 - Never scan all images in gallery list APIs.
+- Use SQL filtering and date grouping for history; only fall back to per-row Python grouping for custom group fields or custom filters.
+- Do not send `promptString` in image list payloads; it is only needed for matching on the server.
+- Do not block the event loop: run scans, imports, and cleanup via `asyncio.to_thread`.
+- Prefer the FTS trigram index for searches of 3+ characters; short terms fall back to `LIKE`.
 - Keep `promptString` matching out of synchronous PNG save latency.
-- Prefer one storage lock and one write for batch operations.
-- Preserve lazy parsing of `comfy_output` shards.
 - Use structured JSON handling rather than string rewriting.
 - Do not restore `imageCount` as a maintained field.
 - Do not introduce persisted Prompt IDs into image mappings.

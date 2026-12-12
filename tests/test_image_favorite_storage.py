@@ -1,18 +1,10 @@
-import json
-
 from storage.image_favorite import ImageFavoriteStorage
 
 
-def read_favorites_file(tmp_path):
-    return json.loads((tmp_path / "image_favorites.json").read_text(encoding="utf-8"))
-
-
-def test_storage_starts_empty_and_creates_file(tmp_path):
+def test_storage_starts_empty(tmp_path):
     storage = ImageFavoriteStorage(tmp_path)
 
     assert storage.get_all() == set()
-    assert (tmp_path / "image_favorites.json").exists()
-    assert read_favorites_file(tmp_path) == {"favorites": []}
 
 
 def test_toggle_adds_then_removes_and_persists(tmp_path):
@@ -21,14 +13,13 @@ def test_toggle_adds_then_removes_and_persists(tmp_path):
 
     assert storage.toggle(image_path) is True
     assert storage.get_all() == {image_path}
-    assert read_favorites_file(tmp_path) == {"favorites": [image_path]}
 
     reloaded = ImageFavoriteStorage(tmp_path)
     assert reloaded.is_favorite(image_path) is True
 
     assert reloaded.toggle(image_path) is False
     assert reloaded.get_all() == set()
-    assert read_favorites_file(tmp_path) == {"favorites": []}
+    assert reloaded.is_favorite(image_path) is False
 
 
 def test_remove_many_only_removes_existing_paths(tmp_path):
@@ -43,34 +34,43 @@ def test_remove_many_only_removes_existing_paths(tmp_path):
     assert storage.remove_many([]) == 0
 
 
-def test_corrupt_file_recovers_to_empty_and_writes_valid_json(tmp_path):
-    (tmp_path / "image_favorites.json").write_text("not-json", encoding="utf-8")
-
+def test_empty_path_is_rejected_and_not_stored(tmp_path):
     storage = ImageFavoriteStorage(tmp_path)
 
+    assert storage.is_favorite("") is False
+    try:
+        storage.toggle("")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("toggle('') should raise ValueError")
     assert storage.get_all() == set()
-    assert storage.toggle("prompt_gallery/a.png") is True
-    assert read_favorites_file(tmp_path) == {"favorites": ["prompt_gallery/a.png"]}
 
 
-def test_invalid_favorites_value_is_ignored(tmp_path):
-    (tmp_path / "image_favorites.json").write_text(
-        json.dumps({"favorites": ["prompt_gallery/a.png", "", 42, None]}),
-        encoding="utf-8",
-    )
-
+def test_duplicate_entries_are_impossible(tmp_path):
     storage = ImageFavoriteStorage(tmp_path)
+    storage.toggle("prompt_gallery/a.png")
+    storage.toggle("prompt_gallery/a.png")
+    storage.toggle("prompt_gallery/a.png")
 
     assert storage.get_all() == {"prompt_gallery/a.png"}
-
-
-def test_toggle_removes_duplicate_entries(tmp_path):
-    (tmp_path / "image_favorites.json").write_text(
-        json.dumps({"favorites": ["prompt_gallery/a.png", "prompt_gallery/a.png"]}),
-        encoding="utf-8",
-    )
-
-    storage = ImageFavoriteStorage(tmp_path)
-
     assert storage.toggle("prompt_gallery/a.png") is False
     assert storage.get_all() == set()
+
+
+def test_favorites_are_stored_on_image_rows_and_filterable(tmp_path):
+    from storage.image_mapping import ImageMappingStorage
+
+    mapping_storage = ImageMappingStorage(tmp_path)
+    mapping_storage.add_mapping("prompt_gallery/a.png", prompt_string="alpha")
+    mapping_storage.add_mapping("prompt_gallery/b.png", prompt_string="beta")
+
+    favorites = ImageFavoriteStorage(tmp_path)
+    assert favorites.toggle("prompt_gallery/a.png") is True
+
+    assert [m["imagePath"] for m in mapping_storage.iter_mappings(only_favorites=True)] == [
+        "prompt_gallery/a.png",
+    ]
+
+    mapping_storage.delete_mappings_by_images(["prompt_gallery/a.png"])
+    assert favorites.get_all() == set()

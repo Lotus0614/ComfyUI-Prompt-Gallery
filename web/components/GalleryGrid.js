@@ -11,15 +11,26 @@ import { LazyList } from './LazyList.js';
 import { useGallery } from './GalleryContext.js';
 import { computeSizeVars } from './SizePresets.js';
 import { comparePinned } from './hooks/useFilteredPrompts.js';
+import { flattenCategories } from '../utils.js';
 
 export function GalleryGrid() {
   const ctx = useGallery();
 
   const gridStyle = useMemo(() => computeSizeVars(ctx.cardSize), [ctx.cardSize]);
 
-  const allCategories = ctx.currentCategoryChildren;
+  // 全局搜索时只展示跨分类的 Prompt 结果，不再展示当前分类的子分类
+  const allCategories = ctx.globalSearchActive ? [] : ctx.currentCategoryChildren;
   const prompts = ctx.filteredPrompts;
   const cardSelectionMode = ctx.isSelectorMode || ctx.selectionMode;
+
+  // 全局搜索结果需要标明 Prompt 所属分类
+  const categoryNameMap = useMemo(() => {
+    const map = new Map();
+    for (const cat of flattenCategories(ctx.categories || [])) {
+      map.set(cat.id, cat.name);
+    }
+    return map;
+  }, [ctx.categories]);
 
   // 搜索时同时过滤分类名称
   const categories = useMemo(() => {
@@ -87,9 +98,10 @@ export function GalleryGrid() {
         const prompt = item.data;
         const promptIndex = index - categories.length;
         return h(GalleryCard, {
-          key: prompt.name,
+          key: `${prompt.categoryId}:${prompt.value}`,
           prompt,
           promptIndex,
+          categoryLabel: ctx.globalSearchActive ? (categoryNameMap.get(prompt.categoryId) || '') : '',
           favorites: ctx.favorites,
           onFavoriteToggle: ctx.handleFavoriteToggle,
           onImageClick: ctx.handleCardClick,
@@ -113,7 +125,9 @@ export function GalleryGrid() {
     [
       categoryPromptCounts,
       categories.length,
+      categoryNameMap,
       ctx.favorites,
+      ctx.globalSearchActive,
       ctx.handleCardClick,
       ctx.handleCategorySelect,
       ctx.handleDeleteCategory,

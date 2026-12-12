@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import List, Optional
 
-from ._config import write_json_atomic
+from ._db import DB_FILENAME, ensure_schema, get_database
 
 
 # 内置字段定义
@@ -210,15 +210,18 @@ class ImageFieldStorage:
     """图片自定义字段管理"""
 
     def __init__(self, storage_dir: Path):
-        self.storage_dir = storage_dir
-        self.fields_file = storage_dir / "image_fields.json"
-        self._lock = threading.Lock()
+        self.storage_dir = Path(storage_dir)
+        self._lock = threading.RLock()
+        self._db = get_database(self.storage_dir / DB_FILENAME)
+        ensure_schema(self._db)
         self._cache = None
         self._ensure_file()
 
     def _ensure_file(self):
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-        if not self.fields_file.exists():
+        has_rows = self._db.connect().execute(
+            "SELECT 1 FROM image_fields LIMIT 1"
+        ).fetchone()
+        if not has_rows:
             self._write_data({"fields": list(_BUILTIN_FIELDS)})
         else:
             # 确保内置字段存在（合并缺失的 builtin 字段，同步名称和 extractCode）
@@ -252,15 +255,28 @@ class ImageFieldStorage:
     def _read_data(self) -> dict:
         if self._cache is not None:
             return self._cache
-        try:
-            with open(self.fields_file, 'r', encoding='utf-8') as f:
-                self._cache = json.load(f)
-        except Exception:
-            self._cache = {"fields": list(_BUILTIN_FIELDS)}
+        rows = self._db.connect().execute(
+            "SELECT data FROM image_fields ORDER BY sort_order, rowid"
+        ).fetchall()
+        fields = []
+        for row in rows:
+            try:
+                fields.append(json.loads(row["data"]))
+            except (TypeError, ValueError):
+                continue
+        self._cache = {"fields": fields} if fields else {"fields": list(_BUILTIN_FIELDS)}
         return self._cache
 
     def _write_data(self, data: dict):
-        write_json_atomic(self.fields_file, data)
+        conn = self._db.connect()
+        with conn:
+            conn.execute("DELETE FROM image_fields")
+            for order, item in enumerate(data.get("fields", [])):
+                conn.execute(
+                    "INSERT INTO image_fields(id, sort_order, data) VALUES(?,?,?)",
+                    (item.get("id") or f"field-{order}", order,
+                     json.dumps(item, ensure_ascii=False)),
+                )
         self._cache = None
 
     def get_all(self) -> List[dict]:

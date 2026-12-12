@@ -13,6 +13,7 @@ import { showToast } from './Toast.js';
 export function GalleryCard({
   prompt,
   promptIndex,
+  categoryLabel = '',
   favorites,
   onFavoriteToggle,
   onImageClick,
@@ -147,6 +148,8 @@ export function GalleryCard({
         ],
       ),
       h('div', { class: 'gallery-card-bottom-bar' }, [
+        categoryLabel &&
+          h('span', { class: 'gallery-card-category-tag', title: categoryLabel }, categoryLabel),
         showValue &&
           h(
             'span',

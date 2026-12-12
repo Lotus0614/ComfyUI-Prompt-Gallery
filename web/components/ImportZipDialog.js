@@ -1,6 +1,6 @@
 /**
  * 导入ZIP对话框
- * 支持拖拽或选择ZIP文件，带分离存储选项
+ * 支持拖拽或选择ZIP文件
  */
 import { h } from '../lib/preact.mjs';
 import { useState, useRef } from '../lib/hooks.mjs';
@@ -11,7 +11,6 @@ import { Icon } from '../lib/icons.mjs';
 export function ImportZipDialog({ isOpen, onClose, currentCategory, onSuccess }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const [importing, setImporting] = useState(false);
-  const [separateStorage, setSeparateStorage] = useState(true);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef(null);
 
@@ -82,7 +81,7 @@ export function ImportZipDialog({ isOpen, onClose, currentCategory, onSuccess })
     setImporting(true);
     try {
       const { importPrompts } = await import('../utils.js');
-      const result = await importPrompts(selectedFile, currentCategory, separateStorage);
+      const result = await importPrompts(selectedFile, currentCategory);
       if (result.success) {
         const parts = [];
         if (result.addedCategories > 0) parts.push(`${result.addedCategories} 个分类`);
@@ -103,7 +102,6 @@ export function ImportZipDialog({ isOpen, onClose, currentCategory, onSuccess })
 
   const handleClose = () => {
     setSelectedFile(null);
-    setSeparateStorage(true);
     setDragging(false);
     dragCounterRef.current = 0;
     onClose();
@@ -179,23 +177,6 @@ export function ImportZipDialog({ isOpen, onClose, currentCategory, onSuccess })
             ),
           ]),
         ]),
-
-      // 分离存储选项
-      h('div', { class: 'import-config', style: { marginTop: '12px' } }, [
-        h('div', { class: 'form-checkbox' }, [
-          h('input', {
-            type: 'checkbox',
-            id: 'zip-separate-storage',
-            checked: separateStorage,
-            onInput: (e) => setSeparateStorage(e.target.checked),
-          }),
-          h('label', { for: 'zip-separate-storage' }, [
-            '分离存储',
-            h('span', { class: 'form-checkbox-recommend' }, '推荐'),
-            ' 写入独立文件，可在设置中随时禁用/删除',
-          ]),
-        ]),
-      ]),
     ],
   );
 }

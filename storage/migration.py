@@ -1029,3 +1029,82 @@ def migrate_prompt_covers_from_prompt_string(
         "message": f"Prompt 封面迁移完成: prompts={changed_prompts}",
         "migrated": changed_prompts > 0,
     }
+
+
+def backfill_prompt_covers(prompt_storage, mapping_storage,
+                           output_dir: Path | None = None) -> dict:
+    """
+    从 SQLite 图片映射为没有封面的 Prompt 补封面（ahocorasick 单次扫描）。
+
+    只填空封面，不覆盖用户已有封面；图片文件不存在（本地）的映射会被跳过。
+    """
+    try:
+        import ahocorasick
+    except ImportError:
+        return {
+            "success": True, "skipped": True, "prompts": 0, "migrated": False,
+            "message": "Prompt 封面迁移已跳过: 缺少 pyahocorasick，请安装 requirements.txt 后重启",
+        }
+
+    coverless = [
+        p for p in prompt_storage.get_all_prompts()
+        if p.get("value") and not p.get("coverImageId")
+    ]
+    if not coverless:
+        return {
+            "success": True, "prompts": 0, "migrated": False,
+            "message": "Prompt 封面迁移完成: prompts=0（没有需要补封面的记录）",
+        }
+
+    lowered_to_keys = {}
+    for prompt in coverless:
+        lowered_to_keys.setdefault(prompt["value"].lower(), []).append(
+            (prompt.get("categoryId", "root"), prompt["value"])
+        )
+
+    automaton = ahocorasick.Automaton()
+    added_words = 0
+    for query in lowered_to_keys:
+        if len(query) >= 2:
+            automaton.add_word(query, query)
+            added_words += 1
+    if not added_words:
+        return {
+            "success": True, "prompts": 0, "migrated": False,
+            "message": "Prompt 封面迁移完成: prompts=0（没有长度足够的 Prompt 值）",
+        }
+    automaton.make_automaton()
+
+    def is_remote(mapping: dict) -> bool:
+        image_path = mapping.get("imagePath") or ""
+        return (mapping.get("type") == "remote"
+                or image_path.startswith(("http://", "https://")))
+
+    best = {}  # (categoryId, value) -> (createdAt, imagePath)
+    for mapping in mapping_storage.iter_mappings():
+        image_path = mapping.get("imagePath")
+        prompt_string = (mapping.get("promptString") or "").lower()
+        if not image_path or not prompt_string:
+            continue
+        if (output_dir is not None and not is_remote(mapping)
+                and not (Path(output_dir) / image_path).exists()):
+            continue
+        score = (mapping.get("fileInfo") or {}).get("createdAt") or 0
+        seen_here = set()
+        for _end, query in automaton.iter(prompt_string):
+            if query in seen_here:
+                continue
+            seen_here.add(query)
+            for key in lowered_to_keys[query]:
+                current = best.get(key)
+                if current is None or score > current[0]:
+                    best[key] = (score, image_path)
+
+    updates = {key: value[1] for key, value in best.items()}
+    changed = prompt_storage.set_cover_batch_by_key(updates) if updates else 0
+    return {
+        "success": True,
+        "prompts": changed,
+        "migrated": changed > 0,
+        "message": f"Prompt 封面迁移完成: prompts={changed}",
+    }

@@ -13,7 +13,6 @@ from ._sse import sse_response
 
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp'}
-COMFY_OUTPUT_SHARD = "comfy_output.images.json"
 METADATA_BATCH_SIZE = 500
 METADATA_CONCURRENCY = 10
 SCAN_PROGRESS_INTERVAL = 1000
@@ -67,8 +66,6 @@ async def _iter_import_output(filter_mode: str, folders: list):
 
     output_dir = Path(folder_paths.get_output_directory())
     _, mapping_storage, _ = get_storage()
-    storage_dir = Path(mapping_storage.storage_dir)
-    target_file = str(storage_dir / COMFY_OUTPUT_SHARD)
 
     yield {
         "event": "progress",
@@ -83,9 +80,7 @@ async def _iter_import_output(filter_mode: str, folders: list):
     }
 
     # 阶段0：加载已有路径，构建去重集合
-    # comfy_output 分片被普通读取排除（懒加载），去重需要显式并入其中的路径
     existing_paths = mapping_storage.get_all_image_paths()
-    existing_paths |= mapping_storage.get_comfy_output_image_paths()
 
     # 构建过滤路径集合
     allowed_dirs = set()
@@ -196,8 +191,7 @@ async def _iter_import_output(filter_mode: str, folders: list):
     }
 
     if mapping_items:
-        # 只追加重写 comfy_output 分片本身，避免经合并写入把分片截断成仅剩本批数据
-        mapping_storage.append_comfy_output_mappings(mapping_items, target_file=target_file)
+        mapping_storage.add_mappings_batch(mapping_items, source="comfy_output.images.json")
 
     yield {
         "event": "done",

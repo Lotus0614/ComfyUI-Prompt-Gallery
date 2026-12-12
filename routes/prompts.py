@@ -74,32 +74,25 @@ async def search_prompts(request):
         except (TypeError, ValueError):
             return web.json_response({"error": "limit 参数必须是整数"}, status=400)
         limit = max(1, min(limit, 500))
-        query = q.lower()
 
         prompt_storage, _, _ = get_storage()
 
-        # 搜索 Prompts（封面只取持久化 coverImageId）
-        all_prompts = prompt_storage.get_all_prompts()
-
-        matched_prompts = []
-        for p in all_prompts:
-            if (query in (p.get("value") or "").lower()
-                    or query in (p.get("name") or "").lower()
-                    or query in (p.get("alias") or "").lower()):
-                matched_prompts.append({
-                    "value": p.get("value"),
-                    "name": p.get("name"),
-                    "categoryId": p.get("categoryId", "root"),
-                    "coverImagePath": p.get("coverImageId"),
-                    "createdAt": p.get("createdAt", 0),
-                    "metadata": p.get("metadata", {}),
-                })
-                if len(matched_prompts) >= limit:
-                    break
+        # 搜索 Prompts（全库，返回真实匹配总数与是否截断）
+        matched_prompts, total = prompt_storage.search_prompts(q, limit)
+        result_prompts = [{
+            "value": p.get("value"),
+            "name": p.get("name"),
+            "categoryId": p.get("categoryId", "root"),
+            "coverImagePath": p.get("coverImageId"),
+            "createdAt": p.get("createdAt", 0),
+            "metadata": p.get("metadata", {}),
+        } for p in matched_prompts]
 
         return web.json_response({
-            "prompts": matched_prompts,
-            "totalCount": len(matched_prompts),
+            "prompts": result_prompts,
+            "totalCount": total,
+            "hasMore": total > limit,
+            "limit": limit,
         })
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)

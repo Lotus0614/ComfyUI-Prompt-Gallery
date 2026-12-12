@@ -234,20 +234,19 @@ function formatBackupName(name) {
 }
 
 function StorageSettings() {
-  const [groups, setGroups] = useState([]);
+  const [dbInfo, setDbInfo] = useState(null);
   const [backups, setBackups] = useState([]);
   const [maxBackups, setMaxBackups] = useState(3);
   const [loading, setLoading] = useState(true);
-  const [expandedPrefix, setExpandedPrefix] = useState(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [filesRes, backupsRes] = await Promise.all([
-        fetch('/prompt_gallery/settings/storage_files').then(r => r.json()),
+      const [dbRes, backupsRes] = await Promise.all([
+        fetch('/prompt_gallery/settings/database_info').then(r => r.json()),
         fetch('/prompt_gallery/settings/backups').then(r => r.json()),
       ]);
-      if (filesRes.success) setGroups(filesRes.groups);
+      if (dbRes.success) setDbInfo(dbRes);
       if (backupsRes.success) {
         setBackups(backupsRes.backups);
         if (backupsRes.maxBackups != null) setMaxBackups(backupsRes.maxBackups);
@@ -259,24 +258,6 @@ function StorageSettings() {
   }, []);
 
   useEffect(() => { loadData(); }, [loadData]);
-
-  const handleToggle = useCallback(async (prefix) => {
-    try {
-      const res = await fetch('/prompt_gallery/settings/storage_files/toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prefix }),
-      }).then(r => r.json());
-      if (res.success) {
-        showToast(res.disabled ? '已禁用，请刷新页面生效' : '已启用，请刷新页面生效', 'success');
-        loadData();
-      } else {
-        showToast(res.error || '操作失败', 'error');
-      }
-    } catch (e) {
-      showToast('操作失败', 'error');
-    }
-  }, [loadData]);
 
   const handleApplyBackup = useCallback(async (name) => {
     if (!confirm(`确定要应用备份 ${formatBackupName(name)} 吗？\n当前数据会先自动备份。`)) return;
@@ -336,43 +317,27 @@ function StorageSettings() {
     ]);
   }
 
-  const renderFileGroups = () => {
-    if (groups.length === 0) {
-      return h('div', { class: 'storage-empty-hint' }, '暂无分片文件');
-    }
-
-    return groups.map(g => {
-      const isExpanded = expandedPrefix === g.prefix;
-      return h('div', { key: g.prefix, class: 'storage-file-group' + (g.disabled ? ' disabled' : '') }, [
-        h('div', { class: 'storage-file-row' }, [
-          h('div', {
-            class: 'storage-file-info',
-            onClick: () => setExpandedPrefix(isExpanded ? null : g.prefix),
-          }, [
-            h(Icon, {
-              name: 'chevron-right',
-              size: 12,
-              class: 'storage-file-chevron' + (isExpanded ? ' expanded' : ''),
-            }),
-            h('span', { class: 'storage-file-name' }, g.prefix),
-            h('span', { class: 'storage-file-size' }, g.totalSizeFormatted),
-          ]),
-          h('button', {
-            class: 'storage-toggle-btn' + (g.disabled ? ' off' : ''),
-            onClick: (e) => { e.stopPropagation(); handleToggle(g.prefix); },
-            title: g.disabled ? '点击启用' : '点击禁用',
-          }, h('div', { class: 'storage-toggle-knob' })),
+  const renderDatabaseInfo = () => {
+    if (!dbInfo) return h('div', { class: 'storage-empty-hint' }, '暂无数据库信息');
+    const counts = dbInfo.counts || {};
+    return h('div', { class: 'storage-file-group' }, [
+      h('div', { class: 'storage-file-row' }, [
+        h('div', { class: 'storage-file-info' }, [
+          h(Icon, { name: 'folder', size: 12 }),
+          h('span', { class: 'storage-file-name' }, 'prompt_gallery.db'),
+          h('span', { class: 'storage-file-size' }, dbInfo.sizeFormatted),
         ]),
-        isExpanded && h('div', { class: 'storage-file-details' },
-          g.files.map(f =>
-            h('div', { key: f.name, class: 'storage-file-detail-row' }, [
-              h('span', { class: 'storage-file-detail-name' }, f.name),
-              h('span', { class: 'storage-file-detail-size' }, f.sizeFormatted),
-            ]),
-          ),
-        ),
-      ]);
-    });
+      ]),
+      h('div', { class: 'storage-file-details' }, [
+        h('div', { class: 'storage-file-detail-row' }, [
+          h('span', { class: 'storage-file-detail-name' }, dbInfo.path),
+        ]),
+        h('div', { class: 'storage-file-detail-row' }, [
+          h('span', { class: 'storage-file-detail-name' },
+            `图片 ${counts.images || 0} · 提示词 ${counts.prompts || 0} · 分类 ${counts.categories || 0} · 收藏 ${counts.image_favorites || 0}`),
+        ]),
+      ]),
+    ]);
   };
 
   const renderBackups = () => {
@@ -420,8 +385,8 @@ function StorageSettings() {
   };
 
   return h('div', { class: 'settings-panel' }, [
-    h('div', { class: 'settings-section-title' }, '存储文件'),
-    renderFileGroups(),
+    h('div', { class: 'settings-section-title' }, '数据库'),
+    renderDatabaseInfo(),
     h('div', { class: 'settings-divider' }),
     h('div', { class: 'settings-section-title' }, '备份管理'),
     h('div', { class: 'backup-list' }, renderBackups()),
